@@ -1,0 +1,73 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">KIA Monitor</string>
+
+    <string name="tab_connection">Подключение</string>
+    <string name="tab_parameters">Параметры</string>
+    <string name="tab_log">Лог</string>
+
+    <string name="status_disconnected">Не подключено</string>
+    <string name="status_connecting">Подключение…</string>
+    <string name="status_connected">Подключено</string>
+    <string name="status_error">Ошибка</string>
+
+    <string name="permissions_title">Нужны разрешения Bluetooth</string>
+    <string name="permissions_body">Приложению нужен доступ к Bluetooth, чтобы найти адаптер ELM327 и подключиться к нему.</string>
+    <string name="grant_permissions">Разрешить</string>
+
+    <string name="bluetooth_off_title">Bluetooth выключен</string>
+    <string name="bluetooth_off_body">Включите Bluetooth, чтобы подключиться к адаптеру.</string>
+    <string name="enable_bluetooth">Включить Bluetooth</string>
+
+    <string name="paired_devices">Сопряжённые устройства</string>
+    <string name="devices_empty">Нет сопряжённых устройств. Сначала спарьте ELM327 в настройках Bluetooth телефона.</string>
+    <string name="refresh">Обновить</string>
+    <string name="search_devices">Найти устройства</string>
+    <string name="searching">Поиск…</string>
+    <string name="connect">Подключить</string>
+    <string name="disconnect">Отключить</string>
+    <string name="initialize">Инициализировать</string>
+    <string name="connecting">Подключение…</string>
+
+    <string name="adapter">Адаптер</string>
+    <string name="protocol">Протокол</string>
+    <string name="voltage">Напряжение</string>
+    <string name="firmware">Прошивка</string>
+    <string name="not_available">—</string>
+
+    <string name="key_parameters">Ключевые параметры</string>
+    <string name="dpf_section">Сажевый фильтр (стандартные PID)</string>
+    <string name="live">LIVE</string>
+    <string name="stop_live">Стоп</string>
+    <string name="update_once">Обновить</string>
+    <string name="not_connected_body">Подключитесь к ELM327 на вкладке «Подключение».</string>
+    <string name="supported_pids">Поддерживаемые PID</string>
+    <string name="read_supported_pids">Считать поддерживаемые PID</string>
+    <string name="supported_pids_empty">Нажмите кнопку, чтобы запросить список поддерживаемых PID.</string>
+    <string name="supported_pids_count">Поддерживается PID: %1$d</string>
+
+    <string name="mode22_title">Запрос Mode 22</string>
+    <string name="mode22_body">Введите 4 hex-символа PID, например 2180. Ответ показывается с заголовками ЭБУ.</string>
+    <string name="mode22_hint">Например, 2180</string>
+    <string name="send">Отправить</string>
+    <string name="mode22_empty">Ответ появится здесь.</string>
+
+    <string name="log_title">Обмен с адаптером</string>
+    <string name="log_empty">Лог пуст.</string>
+    <string name="clear">Очистить</string>
+    <string name="export_csv">CSV</string>
+    <string name="share_log">Поделиться логом</string>
+    <string name="terminal_title">Терминал ELM327</string>
+    <string name="terminal_body">Можно отправлять AT-команды и запросы PID. Команды только на чтение.</string>
+    <string name="terminal_hint">Например, ATI или 010C</string>
+    <string name="sent">Отправлено</string>
+
+    <string name="raw">RAW</string>
+    <string name="value_unknown">нет данных</string>
+    <string name="busy">Выполняется…</string>
+    <string name="mode22_unsupported">PID не поддерживается или нет ответа</string>
+    <string name="mode22_supported">Ответ получен</string>
+
+    <string name="init_hint">Инициализация выполняется автоматически после подключения. Кнопка нужна для повтора.</string>
+    <string name="adapter_not_ready">Адаптер не инициализирован</string>
+</resources>

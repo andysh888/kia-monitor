@@ -1,0 +1,464 @@
+package com.kiamonitor.app.service
+
+import android.annotation.SuppressLint
+import android.app.AppOpsManager
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.app.usage.UsageEvents
+import android.app.usage.UsageStatsManager
+import android.bluetooth.BluetoothManager
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.os.Build
+import android.os.IBinder
+import android.os.Process
+import android.provider.Settings
+import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
+import com.kiamonitor.app.MainActivity
+import com.kiamonitor.app.R
+import com.kiamonitor.app.alert.AlertPlayer
+import com.kiamonitor.app.data.HistoryDatabase
+import com.kiamonitor.app.obd.ConnectionPolicy
+import com.kiamonitor.app.obd.ConnectionState
+import com.kiamonitor.app.obd.MonitorEngine
+import com.kiamonitor.app.obd.MonitorRepository
+import com.kiamonitor.app.obd.MonitorSnapshot
+import com.kiamonitor.app.obd.ObdController
+import com.kiamonitor.app.overlay.OverlayController
+import com.kiamonitor.app.settings.SettingsRepository
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlin.math.roundToInt
+
+class MonitorService : Service() {
+
+    companion object {
+        private const val CHANNEL_ID = "monitor"
+        private const val ALERT_CHANNEL_ID = "regen_alerts"
+        private const val NOTIFICATION_ID = 42
+        private const val ALERT_NOTIFICATION_ID = 43
+        private const val ALERT_REPEAT_MS = 60_000L
+        const val ACTION_START = "com.kiamonitor.app.action.START"
+        const val ACTION_STOP = "com.kiamonitor.app.action.STOP"
+        const val EXTRA_OVERLAY = "show_overlay"
+
+        @Volatile
+        var isRunning: Boolean = false
+            private set
+
+        fun start(context: Context, showOverlay: Boolean = true) {
+            ContextCompat.startForegroundService(
+                context,
+                Intent(context, MonitorService::class.java)
+                    .setAction(ACTION_START)
+                    .putExtra(EXTRA_OVERLAY, showOverlay),
+            )
+        }
+
+        fun stop(context: Context) {
+            context.stopService(Intent(context, MonitorService::class.java))
+        }
+    }
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private var connectionJob: Job? = null
+    private var alertJob: Job? = null
+    private var overlayVisibilityJob: Job? = null
+    private var conflictJob: Job? = null
+    private var overlay: OverlayController? = null
+    private var overlayRequested: Boolean? = null
+    private var alertActive = false
+    private var lastAlertAt = 0L
+    private var wasRegenActive = false
+
+    @Volatile
+    private var excludedAppActive = false
+
+    override fun onCreate() {
+        super.onCreate()
+        SettingsRepository.init(this)
+        HistoryDatabase.init(this)
+        if (overlayRequested == null) {
+            overlayRequested = SettingsRepository.settings.value.enabled
+        }
+        createNotificationChannel()
+        isRunning = true
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == ACTION_STOP) {
+            runCatching { stopForeground(true) }
+            stopSelf()
+            return START_NOT_STICKY
+        }
+
+        if (intent != null && intent.hasExtra(EXTRA_OVERLAY)) {
+            overlayRequested = intent.getBooleanExtra(
+                EXTRA_OVERLAY,
+                overlayRequested ?: SettingsRepository.settings.value.enabled,
+            )
+        }
+
+        val started = runCatching { startForegroundCompat() }.isSuccess
+        if (!started) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        startMonitoring()
+        return START_STICKY
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onDestroy() {
+        isRunning = false
+        connectionJob?.cancel()
+        connectionJob = null
+        alertJob?.cancel()
+        alertJob = null
+        overlayVisibilityJob?.cancel()
+        overlayVisibilityJob = null
+        conflictJob?.cancel()
+        conflictJob = null
+        excludedAppActive = false
+        AlertPlayer.stop()
+        cancelAlertNotification()
+        MonitorEngine.stop()
+        overlay?.hide()
+        overlay = null
+        runCatching { stopForeground(true) }
+        scope.cancel()
+        ObdController.disconnectAsync()
+        super.onDestroy()
+    }
+
+    private fun startMonitoring() {
+        MonitorEngine.start()
+        startConnectionSupervisor()
+        startAlertMonitor()
+        startOverlayVisibilityMonitor()
+        startConflictWatcher()
+    }
+
+    private fun startConflictWatcher() {
+        if (conflictJob?.isActive == true) return
+
+        conflictJob = scope.launch {
+            var lastForeground: String? = null
+            while (isActive) {
+                val settings = SettingsRepository.settings.value
+                val excluded = settings.excludedPackages
+
+                if (excluded.isEmpty() || !hasUsageAccess()) {
+                    excludedAppActive = false
+                } else {
+                    val foreground = foregroundPackage(lastForeground)
+                    lastForeground = foreground
+                    val conflict = foreground != null &&
+                        foreground != packageName &&
+                        foreground in excluded
+                    excludedAppActive = conflict
+
+                    if (conflict && ObdController.state.value is ConnectionState.Connected) {
+                        ObdController.disconnectAsync()
+                    }
+                }
+
+                delay(if (settings.noBatterySaving) 1_000L else 20_000L)
+            }
+        }
+    }
+
+    private fun hasUsageAccess(): Boolean {
+        val appOps = getSystemService(AppOpsManager::class.java) ?: return false
+        return appOps.checkOpNoThrow(
+            AppOpsManager.OPSTR_GET_USAGE_STATS,
+            Process.myUid(),
+            packageName,
+        ) == AppOpsManager.MODE_ALLOWED
+    }
+
+    @Suppress("DEPRECATION")
+    private fun foregroundPackage(previous: String?): String? {
+        val usage = getSystemService(UsageStatsManager::class.java) ?: return previous
+        val now = System.currentTimeMillis()
+        val events = usage.queryEvents(now - 3_600_000L, now)
+        val event = UsageEvents.Event()
+        val type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            UsageEvents.Event.ACTIVITY_RESUMED
+        } else {
+            UsageEvents.Event.MOVE_TO_FOREGROUND
+        }
+
+        var latestTime = -1L
+        var latest: String? = null
+        while (events.hasNextEvent()) {
+            events.getNextEvent(event)
+            if (event.eventType == type && event.timeStamp > latestTime) {
+                latestTime = event.timeStamp
+                latest = event.packageName
+            }
+        }
+        return latest ?: previous
+    }
+
+    private fun startOverlayVisibilityMonitor() {
+        if (overlayVisibilityJob?.isActive == true) return
+
+        overlayVisibilityJob = scope.launch {
+            combine(
+                MonitorRepository.snapshot,
+                SettingsRepository.settings,
+            ) { snapshot, settings -> snapshot to settings }
+                .collect { (snapshot, settings) ->
+                    val requested = overlayRequested ?: settings.enabled
+                    val shouldShow = requested ||
+                        (settings.autoShowOnRegen && snapshot.regenActive)
+                    withContext(Dispatchers.Main) {
+                        if (shouldShow) {
+                            if (overlay == null && Settings.canDrawOverlays(this@MonitorService)) {
+                                overlay = OverlayController(this@MonitorService, scope).also {
+                                    it.show()
+                                }
+                            }
+                        } else {
+                            overlay?.hide()
+                            overlay = null
+                        }
+                    }
+                }
+        }
+    }
+
+    private fun startAlertMonitor() {
+        if (alertJob?.isActive == true) return
+
+        alertJob = scope.launch {
+            while (isActive) {
+                val snapshot = MonitorRepository.snapshot.value
+                val updatedAt = snapshot.updatedAt
+                val fresh = updatedAt != null &&
+                    System.currentTimeMillis() - updatedAt < MonitorRepository.DATA_TIMEOUT_MS
+                val connected = ObdController.state.value is ConnectionState.Connected
+                val gear = snapshot.mode22["gear_position"]?.display
+                val active = connected && fresh && snapshot.regenActive && gear == "P"
+
+                if (snapshot.regenActive && !wasRegenActive) {
+                    if (SettingsRepository.settings.value.regenStartNotification) {
+                        withContext(Dispatchers.Main) {
+                            AlertPlayer.speak(this@MonitorService, "Прожиг")
+                        }
+                    }
+                }
+                wasRegenActive = snapshot.regenActive
+
+                if (!active) {
+                    if (alertActive) {
+                        alertActive = false
+                        withContext(Dispatchers.Main) {
+                            AlertPlayer.stop()
+                        }
+                        cancelAlertNotification()
+                    }
+                } else {
+                    val now = System.currentTimeMillis()
+                    if (!alertActive || now - lastAlertAt >= ALERT_REPEAT_MS) {
+                        val justStarted = !alertActive
+                        alertActive = true
+                        lastAlertAt = now
+                        withContext(Dispatchers.Main) {
+                            if (justStarted) {
+                                AlertPlayer.speak(this@MonitorService, "Активный прожиг!")
+                            } else {
+                                AlertPlayer.play(this@MonitorService)
+                            }
+                        }
+                    }
+                    showAlertNotification(snapshot)
+                }
+
+                delay(1_000L)
+            }
+        }
+    }
+
+    private fun showAlertNotification(snapshot: MonitorSnapshot) {
+        val manager = getSystemService(NotificationManager::class.java) ?: return
+        val progress = snapshot.regenProgressPercent
+        val remaining = snapshot.regenRemainingSeconds
+
+        val text = buildString {
+            append("Остановка при идущем прожиге.")
+            if (progress != null) {
+                append(" Прожиг ${progress.roundToInt()}%")
+            }
+            append(" • осталось ${formatRemaining(remaining)}")
+        }
+
+        val builder = NotificationCompat.Builder(this, ALERT_CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_notification)
+            .setContentTitle("Остановка при идущем прожиге")
+            .setContentText(text)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(text))
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setOnlyAlertOnce(true)
+            .setAutoCancel(true)
+            .setContentIntent(openAppIntent())
+
+        if (progress != null) {
+            builder.setProgress(100, progress.roundToInt().coerceIn(0, 100), false)
+        }
+
+        runCatching { manager.notify(ALERT_NOTIFICATION_ID, builder.build()) }
+    }
+
+    private fun formatRemaining(seconds: Long?): String {
+        if (seconds == null) return "—"
+        val minutes = seconds / 60
+        val rest = seconds % 60
+        return "%d:%02d".format(minutes, rest)
+    }
+
+    private fun cancelAlertNotification() {
+        runCatching {
+            getSystemService(NotificationManager::class.java)?.cancel(ALERT_NOTIFICATION_ID)
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun startConnectionSupervisor() {
+        if (connectionJob?.isActive == true) return
+
+        connectionJob = scope.launch {
+            var attempt = 0
+            var connectedSince = 0L
+            while (isActive) {
+                if (excludedAppActive) {
+                    connectedSince = 0L
+                    delay(1_000L)
+                    continue
+                }
+
+                if (ObdController.state.value is ConnectionState.Connected) {
+                    attempt = 0
+                    val now = System.currentTimeMillis()
+                    if (connectedSince == 0L) connectedSince = now
+                    val lastData = maxOf(
+                        connectedSince,
+                        MonitorRepository.snapshot.value.updatedAt ?: 0L,
+                    )
+                    if (now - lastData > MonitorRepository.DATA_TIMEOUT_MS) {
+                        connectedSince = 0L
+                        ObdController.disconnect()
+                        ConnectionPolicy.allowReconnectNow()
+                        continue
+                    }
+                    delay(1000L)
+                    continue
+                }
+
+                connectedSince = 0L
+                val wait = ConnectionPolicy.reconnectNotBefore - System.currentTimeMillis()
+                if (wait > 0L) {
+                    delay(minOf(wait, 30_000L))
+                    continue
+                }
+
+                val address = SettingsRepository.deviceAddress
+                if (address.isNullOrBlank()) {
+                    delay(30_000L)
+                    continue
+                }
+
+                val adapter = getSystemService(BluetoothManager::class.java)?.adapter
+                val device = runCatching { adapter?.getRemoteDevice(address) }.getOrNull()
+                if (device != null) {
+                    val result = ObdController.connect(applicationContext, device)
+                    if (result.isSuccess) {
+                        attempt = 0
+                        MonitorEngine.start()
+                        delay(1000L)
+                        continue
+                    }
+                }
+
+                attempt++
+                delay(minOf(30_000L, 2_000L * attempt))
+            }
+        }
+    }
+
+    private fun startForegroundCompat() {
+        val notification = buildNotification()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            startForeground(
+                NOTIFICATION_ID,
+                notification,
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE,
+            )
+        } else {
+            startForeground(NOTIFICATION_ID, notification)
+        }
+    }
+
+    private fun buildNotification() = NotificationCompat.Builder(this, CHANNEL_ID)
+        .setSmallIcon(R.drawable.ic_notification)
+        .setContentTitle("KIA Monitor")
+        .setContentText("Фоновый мониторинг DPF")
+        .setContentIntent(openAppIntent())
+        .setOngoing(true)
+        .setSilent(true)
+        .setCategory(NotificationCompat.CATEGORY_SERVICE)
+        .addAction(0, "Остановить", stopIntent())
+        .build()
+
+    private fun openAppIntent(): PendingIntent = PendingIntent.getActivity(
+        this,
+        0,
+        Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
+        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+    )
+
+    private fun stopIntent(): PendingIntent = PendingIntent.getService(
+        this,
+        1,
+        Intent(this, MonitorService::class.java).setAction(ACTION_STOP),
+        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+    )
+
+    private fun createNotificationChannel() {
+        val manager = getSystemService(NotificationManager::class.java) ?: return
+        val monitor = NotificationChannel(
+            CHANNEL_ID,
+            "Мониторинг DPF",
+            NotificationManager.IMPORTANCE_LOW,
+        ).apply {
+            setShowBadge(false)
+            setSound(null, null)
+            enableVibration(false)
+        }
+        val alerts = NotificationChannel(
+            ALERT_CHANNEL_ID,
+            "Оповещения о прожиге",
+            NotificationManager.IMPORTANCE_HIGH,
+        ).apply {
+            setShowBadge(true)
+            setSound(null, null)
+            enableVibration(false)
+        }
+        manager.createNotificationChannels(listOf(monitor, alerts))
+    }
+}
