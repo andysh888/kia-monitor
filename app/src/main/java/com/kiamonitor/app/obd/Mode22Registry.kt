@@ -81,7 +81,7 @@ object Mode22Registry {
         pid = 0xED27,
         ecu = ObdEcu.ECM,
         title = "Датчик аккумуляторной батареи",
-        note = "Ток, напряжение, SOC, SOH и температура AMS. Коэффициент напряжения восстановлен приближённо.",
+        note = "Ток, напряжение, SOC, SOH и температура AMS.",
         decode = ::decodeEd27,
     )
 
@@ -271,7 +271,7 @@ object Mode22Registry {
 
     private fun decodeEd27(data: ByteArray): List<Mode22Value> {
         val current = u8(data, 6)?.let { it * 0.1 }
-        val voltage = u8(data, 7)?.let { it * 0.0866 }
+        val voltage = u8(data, 7)?.let { it * 0.0855 } // 0.0855 - by GPT, 0.0866 by docs
         val temperature = u8(data, 8)?.let { it * 0.5 - 40.0 }
         val soc = u8(data, 9)?.toDouble()
         val soh = u8(data, 10)?.toDouble()

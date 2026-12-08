@@ -11,7 +11,6 @@ import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -31,6 +30,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
@@ -64,8 +64,16 @@ fun MonitoringScreen(
     val landscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
     val fits = remember(landscape) { mutableStateMapOf<String, TextUnit>() }
     var sharedValueFont by remember(landscape) { mutableStateOf(24.sp) }
+    var fontLocked by remember(landscape) { mutableStateOf(false) }
     var avgMode by remember { mutableStateOf(false) }
+    val avgModeState = rememberUpdatedState(avgMode)
     val toggleAvg: () -> Unit = { avgMode = !avgMode }
+
+    LaunchedEffect(landscape) {
+        fontLocked = false
+        delay(1_500L)
+        fontLocked = true
+    }
 
     LaunchedEffect(avgMode) {
         if (avgMode) {
@@ -76,8 +84,10 @@ fun MonitoringScreen(
 
     val fitSink = remember(landscape) {
         { key: String, fit: TextUnit ->
-            fits[key] = fit
-            sharedValueFont = fits.values.minByOrNull { it.value } ?: fit
+            if (!fontLocked && !avgModeState.value) {
+                fits[key] = fit
+                sharedValueFont = fits.values.minByOrNull { it.value } ?: fit
+            }
         }
     }
 
@@ -133,7 +143,7 @@ private fun PortraitBlocks(
                     valueColorOverride = if (avgMode) avgColor else null,
                 )
                 MetricCell(
-                    label = if (avgMode) "От прожига, км/г" else "От прожига, км",
+                        label = if (avgMode) "Сажа, км/г" else "От прожига, км",
                     value = if (avgMode) kmPerGram(ui) else number(ui, "distance_since_regen", 1),
                     modifier = Modifier.weight(1f),
                     valueColorOverride = if (avgMode) avgColor else null,
@@ -274,7 +284,7 @@ private fun LandscapeBlocks(
                     horizontalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
                     MetricCell(
-                        label = if (avgMode) "От прожига, км/г" else "От прожига, км",
+                    label = if (avgMode) "Сажа, км/г" else "От прожига, км",
                         value = if (avgMode) kmPerGram(ui) else number(ui, "distance_since_regen", 1),
                         modifier = Modifier.weight(1f),
                         valueColorOverride = if (avgMode) avgColor else null,
@@ -373,7 +383,7 @@ private fun LandscapeBlocks(
             onClick = onToggleAvg,
             modifier = Modifier
                 .width(42.dp)
-                .fillMaxHeight(),
+                .padding(top = 4.dp),
         )
     }
     }

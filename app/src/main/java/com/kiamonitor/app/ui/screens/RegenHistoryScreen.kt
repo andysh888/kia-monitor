@@ -3,12 +3,13 @@ package com.kiamonitor.app.ui.screens
 import android.content.res.Configuration
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.animateScrollBy
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
@@ -19,7 +20,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -35,9 +35,9 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -50,9 +50,19 @@ import kotlinx.coroutines.launch
 import java.util.Locale
 import kotlin.math.max
 
-private val LandscapeRowHeight = 18.dp
-private val LandscapeTableHeight = LandscapeRowHeight * 10f
 private val LandscapeBarColor = Color(0xFF7F1D1D)
+private val RegenLabels = listOf(
+    "Пробег, км",
+    "Сажа, г",
+    "Ср. ΔP",
+    "Макс ΔP",
+    "Ср. EGT2",
+    "Ср. возд.",
+    "Ср. двиг.",
+    "Топливо, л",
+    "Время двигателя, ч",
+    "Ср. скорость, км/ч",
+)
 
 @Composable
 fun RegenHistoryScreen(ui: UiState, onReload: () -> Unit) {
@@ -89,13 +99,7 @@ fun RegenHistoryScreen(ui: UiState, onReload: () -> Unit) {
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Text(
                         "Высота и «тёмно-красный» столбик — км с прошлого прожига, " +
-                            "ширина — накопленная масса сажи, цвет в портрете — средняя температура воздуха.",
-                    )
-                    Text("Строки таблицы сверху вниз:")
-                    Text(
-                        "1. Пробег, км\n2. Сажа, г\n3. Ср. ΔP\n4. Макс ΔP\n5. Ср. EGT2\n" +
-                            "6. Ср. возд.\n7. Ср. двиг.\n8. Топливо, л\n" +
-                            "9. Время двигателя, ч\n10. Ср. скорость, км/ч",
+                            "ширина — накопленная масса сажи.",
                     )
                     Text("≈ — расчётное значение: прожиг восстановлен по пробегу.")
                     Text("<< и >> сдвигают таблицу на один прожиг.")
@@ -118,12 +122,12 @@ private fun PortraitContent(
 ) {
     val scrollState = rememberScrollState()
     val scope = rememberCoroutineScope()
+
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .verticalScroll(rememberScrollState())
-            .padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
+            .padding(8.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Column(modifier = Modifier.weight(1f)) {
@@ -133,7 +137,7 @@ private fun PortraitContent(
                     fontWeight = FontWeight.SemiBold,
                 )
                 Text(
-                    text = "Высота — км с прошлого прожига, цвет — средняя температура воздуха.",
+                    text = "Высота — км с прошлого прожига, ширина — масса сажи.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -142,29 +146,47 @@ private fun PortraitContent(
         }
 
         if (events.isEmpty()) {
-            Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
-                Text(
-                    text = "Завершённых прожигов пока нет. Данные появятся после первого цикла.",
-                    modifier = Modifier.padding(24.dp),
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
+            Card(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+            ) {
+                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    Text(
+                        text = "Завершённых прожигов пока нет. Данные появятся после первого цикла.",
+                        modifier = Modifier.padding(24.dp),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
             }
             return@Column
         }
 
         val maxDistance = max(1.0, events.maxOf { it.distanceSincePrevKm ?: 0.0 })
 
-        Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
+        Card(
+            modifier = Modifier
+                .fillMaxWidth()
+                .weight(1f),
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        ) {
             Row(
                 modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(8.dp),
+                    .fillMaxSize()
+                    .padding(4.dp),
             ) {
-                TableLabels(maxDistance)
+                RegenLabelsColumn(
+                    modifier = Modifier
+                        .width(132.dp)
+                        .fillMaxHeight(),
+                    fontSize = 14.sp,
+                )
                 Row(
                     modifier = Modifier
                         .weight(1f)
+                        .fillMaxHeight()
                         .horizontalScroll(scrollState),
                     horizontalArrangement = Arrangement.spacedBy(0.dp),
                 ) {
@@ -173,6 +195,7 @@ private fun PortraitContent(
                             event = event,
                             maxDistance = maxDistance,
                             engineHours = engineHours(events, index),
+                            fontSize = 15.sp,
                         )
                     }
                 }
@@ -181,40 +204,37 @@ private fun PortraitContent(
 
         Row(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             RegenButton(
                 label = "<<",
                 onClick = {
                     scope.launch { scrollState.animateScrollBy(-320f) }
                 },
-                modifier = Modifier.weight(1f),
+                modifier = Modifier
+                    .weight(1f)
+                    .height(40.dp),
+                fontSize = 20.sp,
             )
             RegenButton(
                 label = ">>",
                 onClick = {
                     scope.launch { scrollState.animateScrollBy(320f) }
                 },
-                modifier = Modifier.weight(1f),
+                modifier = Modifier
+                    .weight(1f)
+                    .height(40.dp),
+                fontSize = 20.sp,
             )
             RegenButton(
                 label = "Обновить",
                 onClick = onReload,
-                modifier = Modifier.weight(1.6f),
+                modifier = Modifier
+                    .weight(1.6f)
+                    .height(40.dp),
+                fontSize = 20.sp,
             )
         }
-
-        Text(
-            text = "Ширина столбца пропорциональна накопленной массе сажи: минимум при ≤10 г, " +
-                "далее растёт. Таблица под графиком прокручивается вместе со столбцами.",
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-        Text(
-            text = "≈ — расчётное значение: прожиг восстановлен по пробегу после регенерации.",
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
     }
 }
 
@@ -249,25 +269,32 @@ private fun LandscapeContent(
         modifier = Modifier
             .fillMaxSize()
             .padding(4.dp),
-        verticalAlignment = Alignment.Top,
     ) {
-        LandscapeLabels()
+        RegenLabelsColumn(
+            modifier = Modifier
+                .width(140.dp)
+                .fillMaxHeight(),
+            fontSize = 13.sp,
+        )
 
         Box(
             modifier = Modifier
                 .weight(1f)
-                .height(LandscapeTableHeight)
+                .fillMaxHeight()
                 .clipToBounds(),
         ) {
             Row(
-                modifier = Modifier.offset(x = 0.dp - offset),
+                modifier = Modifier
+                    .offset(x = 0.dp - offset)
+                    .fillMaxHeight(),
                 horizontalArrangement = Arrangement.spacedBy(0.dp),
             ) {
                 events.forEachIndexed { index, event ->
-                    RegenEventColumnLandscape(
+                    RegenEventColumn(
                         event = event,
                         maxDistance = maxDistance,
                         engineHours = engineHours(events, index),
+                        fontSize = 13.sp,
                     )
                 }
             }
@@ -295,30 +322,25 @@ private fun LandscapeContent(
 }
 
 @Composable
-private fun LandscapeLabels() {
-    Column(modifier = Modifier.width(140.dp)) {
-        listOf(
-            "Пробег, км",
-            "Сажа, г",
-            "Ср. ΔP",
-            "Макс ΔP",
-            "Ср. EGT2",
-            "Ср. возд.",
-            "Ср. двиг.",
-            "Топливо, л",
-            "Время двигателя, ч",
-            "Ср. скорость, км/ч",
-        ).forEach { label ->
+private fun RegenLabelsColumn(
+    modifier: Modifier,
+    fontSize: TextUnit,
+) {
+    Column(
+        modifier = modifier,
+        verticalArrangement = Arrangement.spacedBy(0.dp),
+    ) {
+        RegenLabels.forEach { label ->
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(LandscapeRowHeight)
+                    .weight(1f)
                     .padding(horizontal = 4.dp),
                 contentAlignment = Alignment.CenterStart,
             ) {
                 Text(
                     text = label,
-                    fontSize = 9.sp,
+                    fontSize = fontSize,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 1,
                 )
@@ -346,16 +368,24 @@ private fun RegenButton(
     modifier: Modifier = Modifier,
     fontSize: TextUnit = 20.sp,
 ) {
-    TextButton(
-        onClick = onClick,
-        modifier = modifier.border(
-            width = 1.dp,
-            color = MaterialTheme.colorScheme.outline,
-            shape = RoundedCornerShape(8.dp),
-        ),
-        contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp),
+    val shape = RoundedCornerShape(8.dp)
+    Box(
+        modifier = modifier
+            .clip(shape)
+            .border(
+                width = 1.dp,
+                color = MaterialTheme.colorScheme.outline,
+                shape = shape,
+            )
+            .clickable(onClick = onClick),
+        contentAlignment = Alignment.Center,
     ) {
-        Text(label, fontSize = fontSize, maxLines = 1)
+        Text(
+            text = label,
+            fontSize = fontSize,
+            maxLines = 1,
+            textAlign = TextAlign.Center,
+        )
     }
 }
 
@@ -364,79 +394,21 @@ private fun RegenHelpButton(
     onClick: () -> Unit,
     fontSize: TextUnit = 16.sp,
 ) {
-    TextButton(
-        onClick = onClick,
+    val shape = RoundedCornerShape(8.dp)
+    Box(
         modifier = Modifier
             .width(44.dp)
             .height(40.dp)
+            .clip(shape)
             .border(
                 width = 1.dp,
                 color = MaterialTheme.colorScheme.outline,
-                shape = RoundedCornerShape(8.dp),
-            ),
-        contentPadding = PaddingValues(0.dp),
+                shape = shape,
+            )
+            .clickable(onClick = onClick),
+        contentAlignment = Alignment.Center,
     ) {
         Text("?", fontSize = fontSize, maxLines = 1)
-    }
-}
-
-@Composable
-private fun TableLabels(maxDistance: Double) {
-    val labelStyle = MaterialTheme.typography.labelSmall
-    Column(modifier = Modifier.width(140.dp)) {
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(170.dp)
-                .padding(horizontal = 8.dp),
-        ) {
-            Text(
-                text = "км",
-                style = labelStyle,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.align(Alignment.TopStart),
-            )
-            Text(
-                text = Decimal(maxDistance, 0),
-                style = labelStyle,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.align(Alignment.TopEnd),
-            )
-            Text(
-                text = "0",
-                style = labelStyle,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.align(Alignment.BottomStart),
-            )
-        }
-        TableLabel("Пробег, км")
-        TableLabel("Сажа, г")
-        TableLabel("Ср. ΔP")
-        TableLabel("Макс ΔP")
-        TableLabel("Ср. EGT2")
-        TableLabel("Ср. возд.")
-        TableLabel("Ср. двиг.")
-        TableLabel("Топливо, л")
-        TableLabel("Время двигателя, ч")
-        TableLabel("Ср. скорость, км/ч")
-    }
-}
-
-@Composable
-private fun TableLabel(text: String) {
-    Box(
-        modifier = Modifier
-            .fillMaxWidth()
-            .height(28.dp)
-            .padding(horizontal = 8.dp),
-        contentAlignment = Alignment.CenterStart,
-    ) {
-        Text(
-            text = text,
-            style = MaterialTheme.typography.labelSmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            maxLines = 1,
-        )
     }
 }
 
@@ -445,48 +417,7 @@ private fun RegenEventColumn(
     event: RegenEvent,
     maxDistance: Double,
     engineHours: Double?,
-) {
-    val barWidth = barWidth(event.sootStartG)
-    val columnWidth = barWidth + 8.dp
-    val fraction = ((event.distanceSincePrevKm ?: 0.0) / maxDistance)
-        .coerceIn(0.0, 1.0)
-        .toFloat()
-
-    Column(modifier = Modifier.width(columnWidth)) {
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(170.dp),
-            contentAlignment = Alignment.BottomCenter,
-        ) {
-            Box(
-                modifier = Modifier
-                    .width(barWidth)
-                    .fillMaxHeight(fraction)
-                    .background(LandscapeBarColor),
-            )
-        }
-
-        TableCell(
-            (if (event.isEstimated) "≈ " else "") + Decimal(event.distanceSincePrevKm, 1),
-        )
-        TableCell(Decimal(event.sootStartG, 1))
-        TableCell(Decimal(event.avgDpHpa, 1))
-        TableCell(Decimal(event.maxDpHpa, 1))
-        TableCell(Decimal(event.avgEgt2C, 0))
-        TableCell(Decimal(event.avgAmbientC, 0))
-        TableCell(Decimal(event.avgEngineC, 0))
-        TableCell(Decimal(event.fuelSincePrevL, 1))
-        TableCell(Decimal(engineHours, 2))
-        TableCell(Decimal(event.avgSpeedKmh, 0))
-    }
-}
-
-@Composable
-private fun RegenEventColumnLandscape(
-    event: RegenEvent,
-    maxDistance: Double,
-    engineHours: Double?,
+    fontSize: TextUnit,
 ) {
     val barWidth = barWidth(event.sootStartG)
     val columnWidth = barWidth + 8.dp
@@ -497,7 +428,7 @@ private fun RegenEventColumnLandscape(
     Box(
         modifier = Modifier
             .width(columnWidth)
-            .height(LandscapeTableHeight),
+            .fillMaxHeight(),
     ) {
         Box(
             modifier = Modifier
@@ -508,53 +439,35 @@ private fun RegenEventColumnLandscape(
         )
 
         Column(modifier = Modifier.fillMaxSize()) {
-            LandscapeCell(
+            RegenValueCell(
                 (if (event.isEstimated) "≈ " else "") + Decimal(event.distanceSincePrevKm, 1),
+                fontSize,
             )
-            LandscapeCell(Decimal(event.sootStartG, 1))
-            LandscapeCell(Decimal(event.avgDpHpa, 1))
-            LandscapeCell(Decimal(event.maxDpHpa, 1))
-            LandscapeCell(Decimal(event.avgEgt2C, 0))
-            LandscapeCell(Decimal(event.avgAmbientC, 0))
-            LandscapeCell(Decimal(event.avgEngineC, 0))
-            LandscapeCell(Decimal(event.fuelSincePrevL, 1))
-            LandscapeCell(Decimal(engineHours, 2))
-            LandscapeCell(Decimal(event.avgSpeedKmh, 0))
+            RegenValueCell(Decimal(event.sootStartG, 1), fontSize)
+            RegenValueCell(Decimal(event.avgDpHpa, 1), fontSize)
+            RegenValueCell(Decimal(event.maxDpHpa, 1), fontSize)
+            RegenValueCell(Decimal(event.avgEgt2C, 0), fontSize)
+            RegenValueCell(Decimal(event.avgAmbientC, 0), fontSize)
+            RegenValueCell(Decimal(event.avgEngineC, 0), fontSize)
+            RegenValueCell(Decimal(event.fuelSincePrevL, 1), fontSize)
+            RegenValueCell(Decimal(engineHours, 2), fontSize)
+            RegenValueCell(Decimal(event.avgSpeedKmh, 0), fontSize)
         }
     }
 }
 
 @Composable
-private fun TableCell(text: String) {
+private fun ColumnScope.RegenValueCell(text: String, fontSize: TextUnit) {
     Box(
         modifier = Modifier
             .fillMaxWidth()
-            .height(28.dp)
-            .padding(horizontal = 2.dp),
-        contentAlignment = Alignment.Center,
-    ) {
-        Text(
-            text = text,
-            style = MaterialTheme.typography.labelSmall,
-            fontSize = 10.sp,
-            textAlign = TextAlign.Center,
-            maxLines = 1,
-        )
-    }
-}
-
-@Composable
-private fun LandscapeCell(text: String) {
-    Box(
-        modifier = Modifier
-            .fillMaxWidth()
-            .height(LandscapeRowHeight)
+            .weight(1f)
             .padding(horizontal = 1.dp),
         contentAlignment = Alignment.Center,
     ) {
         Text(
             text = text,
-            fontSize = 9.sp,
+            fontSize = fontSize,
             color = Color.White,
             textAlign = TextAlign.Center,
             maxLines = 1,
@@ -574,35 +487,6 @@ private fun engineHours(events: List<RegenEvent>, index: Int): Double? {
 private fun barWidth(soot: Double?): androidx.compose.ui.unit.Dp {
     val extra = ((soot ?: 0.0) - 10.0).coerceAtLeast(0.0) * 4.0
     return androidx.compose.ui.unit.Dp((72.0 + extra).toFloat()).coerceAtMost(150.dp)
-}
-
-private fun ambientColor(temperature: Double?): Color {
-    if (temperature == null) return Color(0xFF6B7785)
-    return when {
-        temperature <= 0.0 -> lerp(
-            Color(0xFF4A90E2),
-            Color(0xFF4FC3F7),
-            ((temperature + 20.0) / 20.0).toFloat().coerceIn(0f, 1f),
-        )
-
-        temperature <= 20.0 -> lerp(
-            Color(0xFF4FC3F7),
-            Color(0xFF5BD68A),
-            (temperature / 20.0).toFloat().coerceIn(0f, 1f),
-        )
-
-        temperature <= 35.0 -> lerp(
-            Color(0xFF5BD68A),
-            Color(0xFFFFC857),
-            ((temperature - 20.0) / 15.0).toFloat().coerceIn(0f, 1f),
-        )
-
-        else -> lerp(
-            Color(0xFFFFC857),
-            Color(0xFFFF5252),
-            ((temperature - 35.0) / 15.0).toFloat().coerceIn(0f, 1f),
-        )
-    }
 }
 
 private fun Decimal(value: Double?, decimals: Int): String {

@@ -3,6 +3,7 @@ package com.kiamonitor.app.overlay
 import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Paint
+import android.graphics.Rect
 import android.graphics.RectF
 import android.os.Handler
 import android.os.Looper
@@ -23,6 +24,7 @@ class RegenIndicatorView(context: Context) : View(context) {
         val regenPausedInP: Boolean = false,
         val connected: Boolean = false,
         val showForecast: Boolean = false,
+        val forecastToLeft: Boolean = false,
         val regenProgressPercent: Double? = null,
         val regenRemainingSeconds: Long? = null,
     )
@@ -91,17 +93,21 @@ class RegenIndicatorView(context: Context) : View(context) {
         val card = RectF(0f, 0f, width.toFloat(), height.toFloat())
         canvas.drawRoundRect(card, dp(10f), dp(10f), cardPaint)
 
-        val centerX = width / 2f
+        val showForecast = data.showForecast
+        val edgeInset = dp(9f)
+        val centerX = if (showForecast && data.forecastToLeft) {
+            width - edgeInset
+        } else if (showForecast) {
+            edgeInset
+        } else {
+            width / 2f
+        }
         val barWidth = dp(6f)
         val top = dp(14f)
         val tempHeight = dp(56f)
         val gap = dp(8f)
         val lowerTop = top + tempHeight + gap
-        val showForecast = data.showForecast &&
-            data.regenActive &&
-            data.regenProgressPercent != null
-        val forecastHeight = if (showForecast) dp(38f) else 0f
-        val lowerBottom = height - dp(8f) - forecastHeight
+        val lowerBottom = height - dp(8f)
         val lowerHeight = (lowerBottom - lowerTop).coerceAtLeast(dp(40f))
 
         dotPaint.color = if (data.connected) {
@@ -119,7 +125,7 @@ class RegenIndicatorView(context: Context) : View(context) {
             barWidth = barWidth,
         )
 
-        drawRegenBar(
+        val regenBar = drawRegenBar(
             canvas = canvas,
             centerX = centerX,
             top = lowerTop,
@@ -128,30 +134,56 @@ class RegenIndicatorView(context: Context) : View(context) {
         )
 
         if (showForecast) {
-            drawForecast(canvas, forecastHeight)
+            drawForecast(canvas, regenBar)
         }
     }
 
-    private fun drawForecast(canvas: Canvas, areaHeight: Float) {
-        val textSize = 9f * resources.displayMetrics.scaledDensity
-        forecastStrokePaint.textSize = textSize
-        forecastFillPaint.textSize = textSize
-
+    private fun drawForecast(canvas: Canvas, bar: RectF) {
         val progress = data.regenProgressPercent?.roundToInt()
-        val firstLine = "Завершено: ${progress ?: "—"}%"
+        val firstLine = "${progress ?: "—"}%"
         val secondLine = data.regenRemainingSeconds?.let { seconds ->
             val minutes = seconds / 60
             val rest = seconds % 60
-            "Осталось: %d:%02d".format(minutes, rest)
-        } ?: "Осталось: —"
+            "%d:%02d".format(minutes, rest)
+        } ?: "—"
 
-        val centerX = width / 2f
-        val baseline1 = height - dp(8f) - areaHeight + textSize + dp(4f)
-        val baseline2 = height - dp(10f)
-        canvas.drawText(firstLine, centerX, baseline1, forecastStrokePaint)
-        canvas.drawText(firstLine, centerX, baseline1, forecastFillPaint)
-        canvas.drawText(secondLine, centerX, baseline2, forecastStrokePaint)
-        canvas.drawText(secondLine, centerX, baseline2, forecastFillPaint)
+        val inset = 2f
+        val span = (bar.bottom - bar.top) - inset * 2f
+        if (span <= 0f) return
+
+        val referenceSize = 100f
+        forecastFillPaint.textSize = referenceSize
+        val digitBounds = Rect()
+        forecastFillPaint.getTextBounds("0", 0, 1, digitBounds)
+        val referenceDigitHeight = digitBounds.height().toFloat()
+        if (referenceDigitHeight <= 0f) return
+
+        val textSize = referenceSize * (span / 2.2f) / referenceDigitHeight
+        forecastFillPaint.textSize = textSize
+        forecastStrokePaint.textSize = textSize
+
+        val firstBounds = Rect()
+        forecastFillPaint.getTextBounds(firstLine, 0, firstLine.length, firstBounds)
+        val secondBounds = Rect()
+        forecastFillPaint.getTextBounds(secondLine, 0, secondLine.length, secondBounds)
+
+        val x = if (data.forecastToLeft) {
+            forecastFillPaint.textAlign = Paint.Align.RIGHT
+            forecastStrokePaint.textAlign = Paint.Align.RIGHT
+            bar.left - dp(4f)
+        } else {
+            forecastFillPaint.textAlign = Paint.Align.LEFT
+            forecastStrokePaint.textAlign = Paint.Align.LEFT
+            bar.right + dp(4f)
+        }
+
+        val baseline1 = bar.top + inset - firstBounds.top
+        val baseline2 = bar.bottom - inset - secondBounds.bottom
+
+        canvas.drawText(firstLine, x, baseline1, forecastStrokePaint)
+        canvas.drawText(firstLine, x, baseline1, forecastFillPaint)
+        canvas.drawText(secondLine, x, baseline2, forecastStrokePaint)
+        canvas.drawText(secondLine, x, baseline2, forecastFillPaint)
     }
 
     private fun drawTemperatureBar(
@@ -186,7 +218,7 @@ class RegenIndicatorView(context: Context) : View(context) {
         top: Float,
         height: Float,
         barWidth: Float,
-    ) {
+    ): RectF {
         val left = centerX - barWidth / 2f
         val right = centerX + barWidth / 2f
         val bar = RectF(left, top, right, top + height)
@@ -223,6 +255,7 @@ class RegenIndicatorView(context: Context) : View(context) {
 
         outlinePaint.color = egtColor(data.egt2C)
         canvas.drawRoundRect(bar, barWidth / 2f, barWidth / 2f, outlinePaint)
+        return bar
     }
 
     private fun regenBarColor(regenActive: Boolean): Int {

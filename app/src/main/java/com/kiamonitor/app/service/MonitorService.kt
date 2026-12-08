@@ -29,6 +29,8 @@ import com.kiamonitor.app.obd.MonitorRepository
 import com.kiamonitor.app.obd.MonitorSnapshot
 import com.kiamonitor.app.obd.ObdController
 import com.kiamonitor.app.overlay.OverlayController
+import com.kiamonitor.app.overlay.OverlayPreviewState
+import com.kiamonitor.app.settings.OverlaySettings
 import com.kiamonitor.app.settings.SettingsRepository
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -36,8 +38,6 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.collect
-import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -51,6 +51,7 @@ class MonitorService : Service() {
         private const val NOTIFICATION_ID = 42
         private const val ALERT_NOTIFICATION_ID = 43
         private const val ALERT_REPEAT_MS = 60_000L
+        private const val OVERLAY_PREVIEW_MS = 5_000L
         const val ACTION_START = "com.kiamonitor.app.action.START"
         const val ACTION_STOP = "com.kiamonitor.app.action.STOP"
         const val EXTRA_OVERLAY = "show_overlay"
@@ -219,27 +220,59 @@ class MonitorService : Service() {
         if (overlayVisibilityJob?.isActive == true) return
 
         overlayVisibilityJob = scope.launch {
-            combine(
-                MonitorRepository.snapshot,
-                SettingsRepository.settings,
-            ) { snapshot, settings -> snapshot to settings }
-                .collect { (snapshot, settings) ->
-                    val requested = overlayRequested ?: settings.enabled
-                    val shouldShow = requested ||
-                        (settings.autoShowOnRegen && snapshot.regenActive)
-                    withContext(Dispatchers.Main) {
-                        if (shouldShow) {
-                            if (overlay == null && Settings.canDrawOverlays(this@MonitorService)) {
-                                overlay = OverlayController(this@MonitorService, scope).also {
-                                    it.show()
-                                }
-                            }
-                        } else {
-                            overlay?.hide()
-                            overlay = null
+            var lastSettings: OverlaySettings? = null
+            var previewUntil = 0L
+            var previewForecast = false
+
+            while (isActive) {
+                val snapshot = MonitorRepository.snapshot.value
+                val settings = SettingsRepository.settings.value
+                val now = System.currentTimeMillis()
+                val previous = lastSettings
+
+                if (previous != null && previous != settings) {
+                    val positionChanged = previous.side != settings.side ||
+                        previous.anchor != settings.anchor ||
+                        previous.offsetPx != settings.offsetPx
+                    val enabledChanged = previous.enabled != settings.enabled
+                    val autoShowChanged = previous.autoShowOnRegen != settings.autoShowOnRegen
+                    val forecastChanged = previous.regenForecast != settings.regenForecast
+
+                    if (positionChanged || enabledChanged || autoShowChanged || forecastChanged) {
+                        previewUntil = now + OVERLAY_PREVIEW_MS
+                        previewForecast = forecastChanged && settings.regenForecast
+                        if (enabledChanged) {
+                            overlayRequested = settings.enabled
                         }
                     }
                 }
+                lastSettings = settings
+
+                val previewActive = now < previewUntil
+                val requested = overlayRequested ?: settings.enabled
+                val shouldShow = !OverlayPreviewState.appPreviewActive &&
+                    (requested ||
+                        (settings.autoShowOnRegen && snapshot.regenActive) ||
+                        previewActive)
+
+                withContext(Dispatchers.Main) {
+                    if (shouldShow) {
+                        if (overlay == null && Settings.canDrawOverlays(this@MonitorService)) {
+                            overlay = OverlayController(this@MonitorService, scope).also {
+                                it.setPreview(previewActive, previewForecast)
+                                it.show()
+                            }
+                        } else {
+                            overlay?.setPreview(previewActive, previewForecast)
+                        }
+                    } else {
+                        overlay?.hide()
+                        overlay = null
+                    }
+                }
+
+                delay(500L)
+            }
         }
     }
 

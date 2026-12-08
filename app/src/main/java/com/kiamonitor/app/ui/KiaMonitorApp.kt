@@ -50,6 +50,8 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.kiamonitor.app.obd.ConnectionState
+import com.kiamonitor.app.overlay.FloatingIndicatorPreview
+import com.kiamonitor.app.overlay.RegenIndicatorView
 import com.kiamonitor.app.service.MonitorService
 import com.kiamonitor.app.ui.screens.MonitoringScreen
 import com.kiamonitor.app.ui.screens.RegenHistoryScreen
@@ -229,6 +231,26 @@ fun KiaMonitorApp(viewModel: MainViewModel) {
         viewModel.shutdown()
         activity?.finishAffinity()
     }
+
+    val previewIndicatorData = RegenIndicatorView.IndicatorData(
+        engineTempC = ui.mode22["coolant_temp"]?.value ?: 80.0,
+        oilTempC = ui.mode22["oil_temp"]?.value ?: 90.0,
+        atfTempC = ui.mode22["atf_temp"]?.value ?: 70.0,
+        egt2C = ui.mode22["egt2"]?.value ?: 250.0,
+        distanceSinceRegenKm = ui.mode22["distance_since_regen"]?.value ?: 180.0,
+        sootMassG = ui.mode22["soot_mass"]?.value ?: 6.0,
+        regenActive = ui.regenActive,
+        regenPausedInP = false,
+        connected = ui.connection is ConnectionState.Connected,
+        regenProgressPercent = ui.regenProgressPercent ?: 45.0,
+        regenRemainingSeconds = ui.regenRemainingSeconds ?: 300L,
+    )
+
+    FloatingIndicatorPreview(
+        visible = pagerState.currentPage == 3,
+        settings = ui.settings,
+        data = previewIndicatorData,
+    )
 
     Scaffold(
         snackbarHost = { SnackbarHost(snackbarHostState) },
