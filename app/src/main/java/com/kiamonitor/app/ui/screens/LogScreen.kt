@@ -1,3 +1,8 @@
+/*
+ * Экран журнала обмена с ELM327.
+ * Показывает терминал для отправки AT-команд и PID-запросов, список записей обмена с
+ * цветовой разметкой направлений, кнопки очистки и экспорта в CSV.
+ */
 package com.kiamonitor.app.ui.screens
 
 import androidx.compose.foundation.background
@@ -42,6 +47,15 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
+/**
+ * Экран журнала с терминалом и прокручиваемым списком записей.
+ *
+ * @param ui состояние экрана.
+ * @param onClear очистить журнал.
+ * @param onExport экспортировать журнал в CSV.
+ * @param onTerminalInput обновить текст команды терминала.
+ * @param onSend отправить команду.
+ */
 @Composable
 fun LogScreen(
     ui: UiState,
@@ -116,6 +130,13 @@ fun LogScreen(
     }
 }
 
+/**
+ * Карточка терминала ELM327 с полем ввода и кнопкой отправки.
+ *
+ * @param ui состояние экрана.
+ * @param onTerminalInput обновить текст команды.
+ * @param onSend отправить команду.
+ */
 @Composable
 private fun TerminalCard(
     ui: UiState,
@@ -156,6 +177,11 @@ private fun TerminalCard(
     }
 }
 
+/**
+ * Строка журнала: время, направление и текст записи.
+ *
+ * @param entry запись журнала.
+ */
 @Composable
 private fun LogRow(entry: LogEntry) {
     val time = remember(entry.timestamp) {

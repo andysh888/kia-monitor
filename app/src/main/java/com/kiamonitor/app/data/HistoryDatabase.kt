@@ -1,3 +1,9 @@
+/*
+ * Хранилище истории телеметрии и прожигов на SQLite.
+ * Содержит модели (SamplePoint, ColdStart, RegenEvent, RegenStats, RegenCounterSample)
+ * и синглтон HistoryDatabase с методами чтения/записи сэмплов, холодных запусков,
+ * событий прожига и счётчика, а также миграции схемы.
+ */
 package com.kiamonitor.app.data
 
 import android.content.ContentValues
@@ -56,6 +62,7 @@ data class RegenEvent(
     val startDistanceKm: Double?,
     val avgSpeedKmh: Double? = null,
     val engineRunTimeS: Double? = null,
+    val coldStartsSincePrev: Int? = null,
     val isEstimated: Boolean = false,
 )
 
@@ -77,10 +84,11 @@ data class RegenCounterSample(
 object HistoryDatabase {
 
     private const val DB_NAME = "kia_monitor.db"
-    private const val DB_VERSION = 5
+    private const val DB_VERSION = 6
 
     private var helper: Helper? = null
 
+    /** Инициализирует SQLiteOpenHelper приложения; повторные вызовы игнорируются. */
     fun init(context: Context) {
         if (helper == null) {
             helper = Helper(context.applicationContext)
@@ -90,6 +98,7 @@ object HistoryDatabase {
     private val db: SQLiteDatabase?
         get() = helper?.writableDatabase
 
+    /** Вставляет сэмпл телеметрии в таблицу samples. */
     fun insertSample(sample: SamplePoint) {
         val database = db ?: return
         val values = ContentValues().apply {
@@ -119,6 +128,7 @@ object HistoryDatabase {
         runCatching { database.insert("samples", null, values) }
     }
 
+    /** Возвращает самый свежий сэмпл или null, если данных нет. */
     fun lastSample(): SamplePoint? {
         val database = db ?: return null
         return runCatching {
@@ -137,6 +147,7 @@ object HistoryDatabase {
         }.getOrNull()
     }
 
+    /** Возвращает последнее сохранённое состояние прожига из таблицы samples. */
     fun lastSampleRegenState(): Boolean? {
         val database = db ?: return null
         return runCatching {
@@ -149,6 +160,10 @@ object HistoryDatabase {
         }.getOrNull()
     }
 
+    /**
+     * Возвращает последние сэмплы в хронологическом порядке.
+     * @param limit максимальное число извлекаемых сэмплов
+     */
     fun samples(limit: Int = 20000): List<SamplePoint> {
         val database = db ?: return emptyList()
         return runCatching {
@@ -172,6 +187,7 @@ object HistoryDatabase {
         }.getOrDefault(emptyList())
     }
 
+    /** Возвращает максимальное значение дифференциального давления DPF после указанного времени. */
     fun maxDpSince(ts: Long): Double? {
         val database = db ?: return null
         return runCatching {
@@ -184,6 +200,12 @@ object HistoryDatabase {
         }.getOrNull()
     }
 
+    /**
+     * Агрегирует статистику по сэмплам за интервал времени.
+     * @param fromTs начало интервала (включительно)
+     * @param toTs конец интервала (включительно)
+     * @return средние/максимальные значения или null при отсутствии данных
+     */
     fun regenStats(fromTs: Long, toTs: Long): RegenStats? {
         val database = db ?: return null
         return runCatching {
@@ -214,6 +236,7 @@ object HistoryDatabase {
         }.getOrNull()
     }
 
+    /** Записывает событие холодного запуска с необязательным пробегом. */
     fun insertColdStart(ts: Long, odometerKm: Double?) {
         val database = db ?: return
         val values = ContentValues().apply {
@@ -223,6 +246,7 @@ object HistoryDatabase {
         runCatching { database.insert("cold_starts", null, values) }
     }
 
+    /** Возвращает все холодные запуски в порядке возрастания времени. */
     fun coldStarts(): List<ColdStart> {
         val database = db ?: return emptyList()
         return runCatching {
@@ -249,6 +273,46 @@ object HistoryDatabase {
         }.getOrDefault(emptyList())
     }
 
+    /** Считает холодные запуски в диапазоне пробега (fromKm, toKm]; null при неизвестном toKm. */
+    fun coldStartsBetweenOdometer(fromKm: Double?, toKm: Double?): Int? {
+        if (toKm == null) return null
+        val database = db ?: return null
+        return runCatching {
+            if (fromKm == null) {
+                database.rawQuery(
+                    "SELECT COUNT(*) FROM cold_starts WHERE odometer_km IS NOT NULL AND odometer_km <= ?",
+                    arrayOf(toKm.toString()),
+                ).use { cursor ->
+                    if (cursor.moveToFirst()) cursor.getInt(0) else null
+                }
+            } else {
+                database.rawQuery(
+                    "SELECT COUNT(*) FROM cold_starts " +
+                        "WHERE odometer_km IS NOT NULL AND odometer_km > ? AND odometer_km <= ?",
+                    arrayOf(fromKm.toString(), toKm.toString()),
+                ).use { cursor ->
+                    if (cursor.moveToFirst()) cursor.getInt(0) else null
+                }
+            }
+        }.getOrNull()
+    }
+
+    /** Возвращает пробег на завершении последнего завершённого прожига. */
+    fun lastCompletedRegenEndOdometer(): Double? {
+        val database = db ?: return null
+        return runCatching {
+            database.rawQuery(
+                "SELECT end_odometer_km FROM regen_events " +
+                    "WHERE end_ts IS NOT NULL AND end_odometer_km IS NOT NULL " +
+                    "ORDER BY start_ts DESC LIMIT 1",
+                null,
+            ).use { cursor ->
+                if (cursor.moveToFirst()) cursor.getDouble(0) else null
+            }
+        }.getOrNull()
+    }
+
+    /** Вставляет событие прожига и возвращает его id (или -1 при ошибке). */
     fun insertRegenEvent(event: RegenEvent): Long {
         val database = db ?: return -1L
         val values = ContentValues().apply {
@@ -270,12 +334,14 @@ object HistoryDatabase {
             putNullable("start_distance_km", event.startDistanceKm)
             putNullable("avg_speed_kmh", event.avgSpeedKmh)
             putNullable("engine_run_time_s", event.engineRunTimeS)
+            putNullable("cold_starts_since_prev", event.coldStartsSincePrev)
             put("is_estimated", if (event.isEstimated) 1 else 0)
         }
         return runCatching { database.insert("regen_events", null, values) }
             .getOrDefault(-1L)
     }
 
+    /** Завершает событие прожига, записывая параметры окончания по его id. */
     fun finishRegenEvent(
         id: Long,
         endTs: Long,
@@ -302,6 +368,26 @@ object HistoryDatabase {
         }
     }
 
+    /** Удаляет события с аномальным пробегом между регенерациями и связанные счётчики. */
+    fun deleteAnomalousRegenEvents(maxDistanceKm: Double = RegenSanity.MAX_DISTANCE_KM): Int {
+        val database = db ?: return 0
+        return runCatching {
+            val limit = maxDistanceKm.toString()
+            database.execSQL(
+                "DELETE FROM regen_counter_samples WHERE regen_id IN (" +
+                    "SELECT id FROM regen_events " +
+                    "WHERE distance_since_prev_km IS NOT NULL AND distance_since_prev_km > ?)",
+                arrayOf(limit),
+            )
+            database.delete(
+                "regen_events",
+                "distance_since_prev_km IS NOT NULL AND distance_since_prev_km > ?",
+                arrayOf(limit),
+            )
+        }.getOrDefault(0)
+    }
+
+    /** Возвращает все события прожига в порядке возрастания времени начала. */
     fun regenEvents(): List<RegenEvent> {
         val database = db ?: return emptyList()
         return runCatching {
@@ -323,6 +409,7 @@ object HistoryDatabase {
         }.getOrDefault(emptyList())
     }
 
+    /** Возвращает время окончания самого позднего завершённого прожига. */
     fun lastCompletedRegenEndTs(): Long? {
         val database = db ?: return null
         return runCatching {
@@ -335,6 +422,7 @@ object HistoryDatabase {
         }.getOrNull()
     }
 
+    /** Возвращает время начала самого позднего события прожига. */
     fun lastRegenStartTs(): Long? {
         val database = db ?: return null
         return runCatching {
@@ -344,6 +432,10 @@ object HistoryDatabase {
         }.getOrNull()
     }
 
+    /**
+     * Возвращает пробеги между последними прожигами (от новых к старым).
+     * @param limit сколько последних значений вернуть
+     */
     fun recentRegenDistances(limit: Int = 3): List<Double> {
         val database = db ?: return emptyList()
         return runCatching {
@@ -366,6 +458,7 @@ object HistoryDatabase {
         }.getOrDefault(emptyList())
     }
 
+    /** Записывает сэмпл счётчика прожига, пропуская некорректные id и пустые значения. */
     fun insertRegenCounter(regenId: Long, ts: Long, elapsedS: Long, value: Int?) {
         if (regenId <= 0 || value == null) return
         val database = db ?: return
@@ -378,6 +471,7 @@ object HistoryDatabase {
         runCatching { database.insert("regen_counter_samples", null, values) }
     }
 
+    /** Возвращает сэмплы счётчика для указанного прожига в порядке возрастания времени. */
     fun regenCounterSamples(regenId: Long): List<RegenCounterSample> {
         val database = db ?: return emptyList()
         return runCatching {
@@ -405,6 +499,7 @@ object HistoryDatabase {
         }.getOrDefault(emptyList())
     }
 
+    /** Читает сэмпл телеметрии из текущей строки курсора. */
     private fun readSample(cursor: Cursor): SamplePoint = SamplePoint(
         ts = cursor.getLong(cursor.getColumnIndexOrThrow("ts")),
         odometerKm = cursor.doubleOrNull("odometer_km"),
@@ -431,6 +526,7 @@ object HistoryDatabase {
             ?: (cursor.getInt(cursor.getColumnIndexOrThrow("is_regen")) != 0),
     )
 
+    /** Читает событие прожига из текущей строки курсора. */
     private fun readRegenEvent(cursor: Cursor): RegenEvent = RegenEvent(
         id = cursor.getLong(cursor.getColumnIndexOrThrow("id")),
         startTs = cursor.getLong(cursor.getColumnIndexOrThrow("start_ts")),
@@ -451,37 +547,45 @@ object HistoryDatabase {
         startDistanceKm = cursor.doubleOrNull("start_distance_km"),
         avgSpeedKmh = cursor.doubleOrNull("avg_speed_kmh"),
         engineRunTimeS = cursor.doubleOrNull("engine_run_time_s"),
+        coldStartsSincePrev = cursor.intOrNull("cold_starts_since_prev"),
         isEstimated = cursor.intOrNull("is_estimated")?.let { it != 0 } ?: false,
     )
 
+    /** Читает nullable Double из колонки курсора. */
     private fun Cursor.doubleOrNull(column: String): Double? {
         val index = getColumnIndexOrThrow(column)
         return if (isNull(index)) null else getDouble(index)
     }
 
+    /** Читает nullable Int из колонки курсора. */
     private fun Cursor.intOrNull(column: String): Int? {
         val index = getColumnIndexOrThrow(column)
         return if (isNull(index)) null else getInt(index)
     }
 
+    /** Читает nullable Long из колонки курсора. */
     private fun Cursor.longOrNull(column: String): Long? {
         val index = getColumnIndexOrThrow(column)
         return if (isNull(index)) null else getLong(index)
     }
 
+    /** Кладёт nullable Double, записывая NULL при null-значении. */
     private fun ContentValues.putNullable(key: String, value: Double?) {
         if (value == null) putNull(key) else put(key, value)
     }
 
+    /** Кладёт nullable Int, записывая NULL при null-значении. */
     private fun ContentValues.putNullable(key: String, value: Int?) {
         if (value == null) putNull(key) else put(key, value)
     }
 
+    /** Кладёт nullable Long, записывая NULL при null-значении. */
     private fun ContentValues.putNullable(key: String, value: Long?) {
         if (value == null) putNull(key) else put(key, value)
     }
 
     private class Helper(context: Context) : SQLiteOpenHelper(context, DB_NAME, null, DB_VERSION) {
+        /** Создаёт таблицы samples, cold_starts, regen_events и regen_counter_samples с индексами. */
         override fun onCreate(database: SQLiteDatabase) {
             database.execSQL(
                 """
@@ -546,6 +650,7 @@ object HistoryDatabase {
                     start_distance_km REAL,
                     avg_speed_kmh REAL,
                     engine_run_time_s REAL,
+                    cold_starts_since_prev INTEGER,
                     is_estimated INTEGER NOT NULL DEFAULT 0
                 )
                 """.trimIndent(),
@@ -567,6 +672,7 @@ object HistoryDatabase {
             )
         }
 
+        /** Последовательно применяет миграции схемы к текущей версии базы. */
         override fun onUpgrade(database: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
             if (oldVersion < 2) {
                 database.execSQL("ALTER TABLE samples ADD COLUMN battery_current_a REAL")
@@ -599,6 +705,11 @@ object HistoryDatabase {
                     "ALTER TABLE samples ADD COLUMN regen_state INTEGER NOT NULL DEFAULT 0",
                 )
                 database.execSQL("UPDATE samples SET regen_state = is_regen")
+            }
+            if (oldVersion < 6) {
+                database.execSQL(
+                    "ALTER TABLE regen_events ADD COLUMN cold_starts_since_prev INTEGER",
+                )
             }
         }
     }

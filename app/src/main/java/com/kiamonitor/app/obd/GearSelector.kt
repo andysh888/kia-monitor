@@ -1,3 +1,7 @@
+/*
+ * Декодирование положения селектора КПП из байтов ответа TCM:
+ * настраиваемый индекс байта, извлечение младших трёх бит и текстовой метки.
+ */
 package com.kiamonitor.app.obd
 
 object GearSelector {
@@ -5,6 +9,7 @@ object GearSelector {
     @Volatile
     var byteIndex: Int = 20
 
+    /** Возвращает значение положения селектора из байта данных или null, если индекс вне диапазона. */
     fun raw(data: ByteArray): Int? {
         if (byteIndex !in data.indices) return null
 
@@ -12,6 +17,7 @@ object GearSelector {
         return (data[byteIndex].toInt() and 0xFF) and 0x07
     }
 
+    /** Преобразует сырое значение селектора в буквенную метку либо «?» при неизвестном коде. */
     fun label(raw: Int?): String = when (raw) {
         0 -> "D"
         1 -> "N"

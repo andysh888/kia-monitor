@@ -1,3 +1,9 @@
+/*
+ * Экран истории накопления сажи в DPF.
+ * Рисует график массы сажи по одометру с цветом линии по средней температуре выхлопа,
+ * отмечает холодные пуски, поддерживает масштабирование и сдвиг по пробегу, а также
+ * портретную и ландшафтную раскладку со справкой.
+ */
 package com.kiamonitor.app.ui.screens
 
 import android.content.res.Configuration
@@ -48,6 +54,12 @@ import java.util.Locale
 import kotlin.math.max
 import kotlin.math.roundToLong
 
+/**
+ * Экран истории сажи с графиком и управлением масштабом/сдвигом.
+ *
+ * @param ui состояние экрана с выборками сажи и холодными пусками.
+ * @param onReload перезагрузить историю.
+ */
 @Composable
 fun SootHistoryScreen(ui: UiState, onReload: () -> Unit) {
     val data = remember(ui.sootSamples) {
@@ -247,6 +259,15 @@ fun SootHistoryScreen(ui: UiState, onReload: () -> Unit) {
     }
 }
 
+/**
+ * Карточка с графиком сажи или сообщением о недостатке данных.
+ *
+ * @param data отсортированные точки выборок.
+ * @param coldStarts список холодных пусков.
+ * @param centerKm центр видимой области по одометру.
+ * @param visibleKm ширина видимой области в километрах.
+ * @param landscape ландшафтная ли раскладка.
+ */
 @Composable
 private fun SootChartCard(
     data: List<SamplePoint>,
@@ -279,6 +300,17 @@ private fun SootChartCard(
     }
 }
 
+/**
+ * Колонка кнопок управления графиком для ландшафтной раскладки.
+ *
+ * @param landscape ландшафтная ли раскладка.
+ * @param count количество записей.
+ * @param onReload перезагрузить историю.
+ * @param onZoomIn приблизить.
+ * @param onZoomOut отдалить.
+ * @param onShiftEarlier сдвинуть раньше по пробегу.
+ * @param onShiftLater сдвинуть позже по пробегу.
+ */
 @Composable
 private fun SootButtonsColumn(
     landscape: Boolean,
@@ -318,6 +350,13 @@ private fun SootButtonsColumn(
     }
 }
 
+/**
+ * Кнопка с рамкой для управления графиком.
+ *
+ * @param label текст кнопки.
+ * @param onClick обработчик нажатия.
+ * @param modifier модификатор кнопки.
+ */
 @Composable
 private fun SootButton(
     label: String,
@@ -340,6 +379,12 @@ private fun SootButton(
     }
 }
 
+/**
+ * Кнопка «?» для открытия справки по графику.
+ *
+ * @param onClick обработчик нажатия.
+ * @param modifier модификатор кнопки.
+ */
 @Composable
 private fun SootHelpButton(
     onClick: () -> Unit,
@@ -363,6 +408,16 @@ private fun SootHelpButton(
     }
 }
 
+/**
+ * Рисует график массы сажи по одометру с сеткой, подписями осей и холодными пусками.
+ *
+ * @param data отсортированные точки выборок.
+ * @param coldStarts список холодных пусков.
+ * @param centerKm центр видимой области по одометру.
+ * @param visibleKm ширина видимой области в километрах.
+ * @param landscape ландшафтная ли раскладка.
+ * @param showLabels показывать ли подписи осей.
+ */
 @Composable
 private fun SootChart(
     data: List<SamplePoint>,
@@ -396,9 +451,11 @@ private fun SootChart(
         val endKm = (centerKm + visibleKm / 2f).toDouble().coerceAtMost(maxOdo + 50.0)
         val rangeKm = (endKm - startKm).coerceAtLeast(1.0)
 
+        /** Переводит одометр в экранную координату X. */
         fun x(odometer: Double): Float =
             left + ((odometer - startKm) / rangeKm * chartWidth).toFloat()
 
+        /** Переводит массу сажи в экранную координату Y. */
         fun y(soot: Double): Float =
             top + chartHeight - (soot / maxSoot * chartHeight).toFloat()
 
@@ -525,6 +582,12 @@ private fun SootChart(
     }
 }
 
+/**
+ * Форматирует значение оси одометра с разделением тысяч пробелом.
+ *
+ * @param value значение в километрах.
+ * @return строка для подписи оси.
+ */
 private fun formatKmAxis(value: Double): String {
     val text = value.roundToLong().toString()
     return if (text.length > 3) {
@@ -534,6 +597,12 @@ private fun formatKmAxis(value: Double): String {
     }
 }
 
+/**
+ * Подбирает цвет линии по средней температуре выхлопа (от синего к красному).
+ *
+ * @param temperature средняя температура или null.
+ * @return цвет отрезка графика.
+ */
 private fun temperatureColor(temperature: Double?): Color {
     if (temperature == null) return Color(0xFF9AA6B2)
     return when {

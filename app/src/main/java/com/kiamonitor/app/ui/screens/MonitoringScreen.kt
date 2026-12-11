@@ -1,3 +1,9 @@
+/*
+ * Экран живого мониторинга ключевых параметров.
+ * Показывает блоки DPF, температур и электрики в портретной или ландшафтной раскладке,
+ * переключает режим средних/максимальных значений, автоматически подбирает размер шрифта
+ * под размер ячейки и приглушает значения при устаревших данных.
+ */
 package com.kiamonitor.app.ui.screens
 
 import android.content.res.Configuration
@@ -56,6 +62,12 @@ private val LocalStale = staticCompositionLocalOf { false }
 private val LocalSharedValueFont = staticCompositionLocalOf { 20.sp }
 private val LocalValueFitSink = staticCompositionLocalOf<((String, TextUnit) -> Unit)?> { null }
 
+/**
+ * Экран мониторинга, выбирающий раскладку по ориентации экрана.
+ *
+ * @param ui состояние экрана с текущими параметрами.
+ * @param stale признак устаревших данных.
+ */
 @Composable
 fun MonitoringScreen(
     ui: UiState,
@@ -111,6 +123,14 @@ fun MonitoringScreen(
     }
 }
 
+/**
+ * Портретная раскладка: вертикальный стек блоков DPF, температур и электрики.
+ *
+ * @param ui состояние экрана.
+ * @param avgMode включён ли режим средних/максимальных значений.
+ * @param onToggleAvg переключить режим средних/максимальных значений.
+ * @param modifier модификатор контейнера.
+ */
 @Composable
 private fun PortraitBlocks(
     ui: UiState,
@@ -239,6 +259,14 @@ private fun PortraitBlocks(
     }
 }
 
+/**
+ * Ландшафтная раскладка: горизонтальные блоки DPF, температур и электрики с кнопкой режима.
+ *
+ * @param ui состояние экрана.
+ * @param avgMode включён ли режим средних/максимальных значений.
+ * @param onToggleAvg переключить режим средних/максимальных значений.
+ * @param modifier модификатор контейнера.
+ */
 @Composable
 private fun LandscapeBlocks(
     ui: UiState,
@@ -389,6 +417,13 @@ private fun LandscapeBlocks(
     }
 }
 
+/**
+ * Ячейка дифференциального давления DPF: текущее значение или максимум с прошлого прожига.
+ *
+ * @param ui состояние экрана.
+ * @param avgMode показывать ли максимум вместо текущего значения.
+ * @param modifier модификатор ячейки.
+ */
 @Composable
 private fun DeltaPressureCell(
     ui: UiState,
@@ -408,6 +443,14 @@ private fun DeltaPressureCell(
     )
 }
 
+/**
+ * Карточка-секция с заголовком и необязательным действием в правом верхнем углу.
+ *
+ * @param title заголовок секции.
+ * @param modifier модификатор карточки.
+ * @param action необязательный Composable-элемент действия.
+ * @param content содержимое секции.
+ */
 @Composable
 private fun SectionCard(
     title: String,
@@ -447,6 +490,12 @@ private fun SectionCard(
     }
 }
 
+/**
+ * Кнопка переключения режима средних/максимальных значений.
+ *
+ * @param active включён ли режим.
+ * @param onClick обработчик нажатия.
+ */
 @Composable
 private fun AvgMaxButton(active: Boolean, onClick: () -> Unit) {
     TextButton(
@@ -460,6 +509,13 @@ private fun AvgMaxButton(active: Boolean, onClick: () -> Unit) {
     }
 }
 
+/**
+ * Вертикальная кнопка режима средних/максимальных значений для ландшафта.
+ *
+ * @param active включён ли режим.
+ * @param onClick обработчик нажатия.
+ * @param modifier модификатор кнопки.
+ */
 @Composable
 private fun AvgMaxLandscapeButton(
     active: Boolean,
@@ -489,6 +545,15 @@ private fun AvgMaxLandscapeButton(
     }
 }
 
+/**
+ * Ячейка метрики с подписью и автоматически масштабируемым значением.
+ *
+ * @param label подпись метрики.
+ * @param value отформатированное значение.
+ * @param modifier модификатор ячейки.
+ * @param highlight выделять ли значение акцентным цветом.
+ * @param valueColorOverride необязательный цвет значения.
+ */
 @Composable
 private fun MetricCell(
     label: String,
@@ -544,6 +609,14 @@ private fun MetricCell(
     }
 }
 
+/**
+ * Значение, подбирающее единый размер шрифта под доступную область ячейки.
+ *
+ * @param text отображаемый текст.
+ * @param fitKey ключ для согласования размера между ячейками.
+ * @param color цвет текста.
+ * @param modifier модификатор контейнера.
+ */
 @Composable
 private fun AutoSizeValue(
     text: String,
@@ -599,13 +672,41 @@ private fun AutoSizeValue(
     }
 }
 
+/**
+ * Возвращает значение Mode 22 по ключу.
+ *
+ * @param ui состояние экрана.
+ * @param key ключ параметра.
+ * @return значение или null, если данных нет.
+ */
 private fun value(ui: UiState, key: String): Mode22Value? = ui.mode22[key]
 
+/**
+ * Форматирует числовое значение Mode 22 с заданным числом знаков.
+ *
+ * @param ui состояние экрана.
+ * @param key ключ параметра.
+ * @param decimals количество знаков после запятой.
+ * @return отформатированная строка или «—».
+ */
 private fun number(ui: UiState, key: String, decimals: Int): String =
     value(ui, key)?.value?.let { decimal(it, decimals) } ?: "—"
 
+/**
+ * Возвращает текстовое представление значения Mode 22.
+ *
+ * @param ui состояние экрана.
+ * @param key ключ параметра.
+ * @return строка отображения или null.
+ */
 private fun display(ui: UiState, key: String): String? = value(ui, key)?.display
 
+/**
+ * Считает массу сажи на 100 км по пробегу после прожига.
+ *
+ * @param ui состояние экрана.
+ * @return отформатированное значение или «—».
+ */
 private fun sootPer100(ui: UiState): String {
     val soot = value(ui, "soot_mass")?.value
     val distance = value(ui, "distance_since_regen")?.value
@@ -616,6 +717,12 @@ private fun sootPer100(ui: UiState): String {
     }
 }
 
+/**
+ * Считает пробег на грамм сажи по массе сажи и пробегу после прожига.
+ *
+ * @param ui состояние экрана.
+ * @return отформатированное значение или «—».
+ */
 private fun kmPerGram(ui: UiState): String {
     val soot = value(ui, "soot_mass")?.value
     val distance = value(ui, "distance_since_regen")?.value
@@ -626,6 +733,12 @@ private fun kmPerGram(ui: UiState): String {
     }
 }
 
+/**
+ * Средняя температура EGT по доступным датчикам EGT1 и EGT2.
+ *
+ * @param ui состояние экрана.
+ * @return отформатированное значение или «—».
+ */
 private fun averageEgt(ui: UiState): String {
     val values = listOfNotNull(
         value(ui, "egt1")?.value,
@@ -634,6 +747,13 @@ private fun averageEgt(ui: UiState): String {
     return if (values.isEmpty()) "—" else decimal(values.average(), 0)
 }
 
+/**
+ * Форматирует число с заданным числом знаков после запятой.
+ *
+ * @param value значение.
+ * @param decimals количество знаков (0–3).
+ * @return отформатированная строка.
+ */
 private fun decimal(value: Double, decimals: Int): String {
     val format = when (decimals) {
         0 -> "%.0f"

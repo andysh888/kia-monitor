@@ -1,3 +1,8 @@
+/*
+ * Реестр Kia-специфичных PID Mode 21/22: описание ECU, моделей значений,
+ * определение и разбор запросов, каталог поддерживаемых PID и функции
+ * декодирования ответов в именованные значения.
+ */
 package com.kiamonitor.app.obd
 
 enum class ObdEcu(
@@ -145,9 +150,11 @@ object Mode22Registry {
     val tcm: Mode22PidDefinition = tcmFl
     val manualOnly: List<Mode22PidDefinition> = listOf(ed01)
 
+    /** Находит определение PID по service и PID. */
     fun find(service: Int, pid: Int): Mode22PidDefinition? =
         all.firstOrNull { it.service == service && it.pid == pid }
 
+    /** Разбирает hex-строку запроса (4 или 6 символов) в service, PID и целевой ECU. */
     fun parseRequest(input: String): Mode22Request? {
         val hex = input.trim().replace(" ", "").uppercase()
         return when (hex.length) {
@@ -175,7 +182,9 @@ object Mode22Registry {
         }
     }
 
+    /** Декодирует ответ ED03: температуры EGT, пробеги, результат и счётчик регенерации. */
     private fun decodeEd03(data: ByteArray): List<Mode22Value> {
+        /** Возвращает индекс байта с учётом префикса ED03. */
         fun at(byteIndex: Int) = ED03_PREFIX + byteIndex
 
         val egt1 = u8(data, at(37))?.let { it * 4.7098 + 99.0 }
@@ -233,6 +242,7 @@ object Mode22Registry {
         )
     }
 
+    /** Декодирует ответ ED94: масса сажи в граммах. */
     private fun decodeEd94(data: ByteArray): List<Mode22Value> {
         val raw = u8(data, 7)
         return listOf(
@@ -245,6 +255,7 @@ object Mode22Registry {
         )
     }
 
+    /** Декодирует ответ E0F1: дифференциальное давление DPF в гПа. */
     private fun decodeE0f1(data: ByteArray): List<Mode22Value> {
         val raw = u8(data, 31)
         return listOf(
@@ -257,6 +268,7 @@ object Mode22Registry {
         )
     }
 
+    /** Декодирует ответ ED02: температура моторного масла. */
     private fun decodeEd02(data: ByteArray): List<Mode22Value> {
         val oil = u8(data, 23)?.let { it - 40.0 }
         return listOf(
@@ -269,9 +281,10 @@ object Mode22Registry {
         )
     }
 
+    /** Декодирует ответ ED27: ток, напряжение, температура, SOC, SOH, ёмкость и статус зарядки АКБ. */
     private fun decodeEd27(data: ByteArray): List<Mode22Value> {
         val current = u8(data, 6)?.let { it * 0.1 }
-        val voltage = u8(data, 7)?.let { it * 0.0855 } // 0.0855 - by GPT, 0.0866 by docs
+        val voltage = u8(data, 7)?.let { it * 0.05 + 6.0 } // 0.0855 - by GPT, 0.0866 by docs
         val temperature = u8(data, 8)?.let { it * 0.5 - 40.0 }
         val soc = u8(data, 9)?.toDouble()
         val soh = u8(data, 10)?.toDouble()
@@ -324,6 +337,7 @@ object Mode22Registry {
         )
     }
 
+    /** Декодирует ответ ED01: крутящий момент и состояние вентиляторов. */
     private fun decodeEd01(data: ByteArray): List<Mode22Value> {
         val torque = u8(data, 30)?.let { it * 2.3529 }
         val fanLow = u8(data, 22)?.let { it * 100.0 / 255.0 }
@@ -351,6 +365,7 @@ object Mode22Registry {
         )
     }
 
+    /** Декодирует ответ 21A0/2201A0: температура ATF, селектор и сырые данные TCM. */
     private fun decode21a0(data: ByteArray): List<Mode22Value> {
         val atf = u8(data, 13)?.let { it - 40.0 }
         val gearRaw = GearSelector.raw(data)
@@ -382,9 +397,11 @@ object Mode22Registry {
         )
     }
 
+    /** Читает байт как беззнаковое число или null, если индекс вне диапазона. */
     private fun u8(data: ByteArray, index: Int): Int? =
         if (index in data.indices) data[index].toInt() and 0xFF else null
 
+    /** Читает четыре байта как беззнаковое 32-битное число (big-endian) или null при нехватке данных. */
     private fun u32(data: ByteArray, index: Int): Long? {
         if (index < 0 || index + 3 >= data.size) return null
         return ((data[index].toLong() and 0xFF) shl 24) or
@@ -393,6 +410,7 @@ object Mode22Registry {
             (data[index + 3].toLong() and 0xFF)
     }
 
+    /** Читает отдельный бит байта по индексу байта и позиции бита; null, если байт недоступен. */
     private fun bit(data: ByteArray, byteIndex: Int, bitIndex: Int): Boolean? {
         val value = u8(data, byteIndex) ?: return null
         return ((value shr bitIndex) and 1) == 1

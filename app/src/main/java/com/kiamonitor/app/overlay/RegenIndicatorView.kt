@@ -1,3 +1,9 @@
+/*
+ * Кастомное View плавающего индикатора регенерации DPF.
+ * Отрисовывает цветовые блоки температур двигателя, масла и ATF, полосу прогресса сажи и
+ * пробега после прожига, мигающую полосу активной регенерации, индикатор подключения и,
+ * в широком режиме, прогноз прожига с процентом и оставшимся временем.
+ */
 package com.kiamonitor.app.overlay
 
 import android.content.Context
@@ -33,6 +39,7 @@ class RegenIndicatorView(context: Context) : View(context) {
 
     private val handler = Handler(Looper.getMainLooper())
     private val ticker = object : Runnable {
+        /** Перерисовывает View и планирует следующий тик, пока идёт регенерация. */
         override fun run() {
             if (data.regenActive) {
                 invalidate()
@@ -66,6 +73,11 @@ class RegenIndicatorView(context: Context) : View(context) {
         textAlign = Paint.Align.CENTER
     }
 
+    /**
+     * Обновляет данные индикатора и перезапускает анимацию при активной регенерации.
+     *
+     * @param newData новые данные для отрисовки.
+     */
     fun update(newData: IndicatorData) {
         data = newData
         handler.removeCallbacks(ticker)
@@ -75,6 +87,7 @@ class RegenIndicatorView(context: Context) : View(context) {
         invalidate()
     }
 
+    /** Запускает анимацию обновления, если регенерация активна. */
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
         if (data.regenActive) {
@@ -82,11 +95,13 @@ class RegenIndicatorView(context: Context) : View(context) {
         }
     }
 
+    /** Останавливает анимацию при откреплении View от окна. */
     override fun onDetachedFromWindow() {
         handler.removeCallbacks(ticker)
         super.onDetachedFromWindow()
     }
 
+    /** Рисует карточку индикатора: температуры, полосу прожига, прогноз и точку подключения. */
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
 
@@ -138,6 +153,12 @@ class RegenIndicatorView(context: Context) : View(context) {
         }
     }
 
+    /**
+     * Рисует текст прогноза прожига (процент и оставшееся время) рядом с полосой.
+     *
+     * @param canvas холст для отрисовки.
+     * @param bar прямоугольник полосы прожига.
+     */
     private fun drawForecast(canvas: Canvas, bar: RectF) {
         val progress = data.regenProgressPercent?.roundToInt()
         val firstLine = "${progress ?: "—"}%"
@@ -186,6 +207,15 @@ class RegenIndicatorView(context: Context) : View(context) {
         canvas.drawText(secondLine, x, baseline2, forecastFillPaint)
     }
 
+    /**
+     * Рисует три цветовых блока температур (двигатель, масло, ATF).
+     *
+     * @param canvas холст для отрисовки.
+     * @param centerX горизонтальный центр полосы.
+     * @param top верхняя граница области.
+     * @param height доступная высота.
+     * @param barWidth ширина полосы.
+     */
     private fun drawTemperatureBar(
         canvas: Canvas,
         centerX: Float,
@@ -212,6 +242,16 @@ class RegenIndicatorView(context: Context) : View(context) {
         }
     }
 
+    /**
+     * Рисует полосу прогресса сажи/пробега и цветную рамку по температуре EGT2.
+     *
+     * @param canvas холст для отрисовки.
+     * @param centerX горизонтальный центр полосы.
+     * @param top верхняя граница полосы.
+     * @param height высота полосы.
+     * @param barWidth ширина полосы.
+     * @return прямоугольник нарисованной полосы.
+     */
     private fun drawRegenBar(
         canvas: Canvas,
         centerX: Float,
@@ -258,6 +298,12 @@ class RegenIndicatorView(context: Context) : View(context) {
         return bar
     }
 
+    /**
+     * Выбирает цвет полосы прожига с учётом активности и паузы на передаче P.
+     *
+     * @param regenActive активна ли регенерация.
+     * @return цвет фона полосы.
+     */
     private fun regenBarColor(regenActive: Boolean): Int {
         if (!regenActive) return 0xFFE6E9EC.toInt()
 
@@ -272,6 +318,7 @@ class RegenIndicatorView(context: Context) : View(context) {
         }
     }
 
+    /** Возвращает цвет блока температуры двигателя по значению. */
     private fun engineColor(value: Double?): Int = when {
         value == null -> 0xFF6B7785.toInt()
         value < 30.0 -> 0xFF4A90E2.toInt()
@@ -279,6 +326,7 @@ class RegenIndicatorView(context: Context) : View(context) {
         else -> 0xFF5BD68A.toInt()
     }
 
+    /** Возвращает цвет блока температуры масла по значению. */
     private fun oilColor(value: Double?): Int = when {
         value == null -> 0xFF6B7785.toInt()
         value < 30.0 -> 0xFF4A90E2.toInt()
@@ -286,6 +334,7 @@ class RegenIndicatorView(context: Context) : View(context) {
         else -> 0xFF5BD68A.toInt()
     }
 
+    /** Возвращает цвет блока температуры ATF по значению. */
     private fun atfColor(value: Double?): Int = when {
         value == null -> 0xFF6B7785.toInt()
         value < 30.0 -> 0xFF4A90E2.toInt()
@@ -295,6 +344,7 @@ class RegenIndicatorView(context: Context) : View(context) {
         else -> 0xFFFF5252.toInt()
     }
 
+    /** Возвращает цвет рамки полосы по температуре EGT2. */
     private fun egtColor(value: Double?): Int = when {
         value == null -> 0xFF9AA6B2.toInt()
         value < 340.0 -> 0xFFE6E9EC.toInt()
@@ -302,6 +352,7 @@ class RegenIndicatorView(context: Context) : View(context) {
         else -> 0xFFFF5252.toInt()
     }
 
+    /** Переводит значение в dp в пиксели экрана. */
     private fun dp(value: Float): Float =
         value * resources.displayMetrics.density
 }

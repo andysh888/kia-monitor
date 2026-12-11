@@ -1,3 +1,8 @@
+/*
+ * Экран настроек приложения.
+ * Содержит карточки выбора адаптера ELM327, программ-исключений, режима опроса и экономии,
+ * настроек плавающего индикатора, автозапуска и фоновых разрешений.
+ */
 package com.kiamonitor.app.ui.screens
 
 import androidx.compose.foundation.clickable
@@ -48,6 +53,36 @@ import com.kiamonitor.app.settings.OverlaySide
 import com.kiamonitor.app.ui.UiState
 import com.kiamonitor.app.ui.theme.Success
 
+/**
+ * Экран настроек, собирающий все карточки параметров и колбэки их изменения.
+ *
+ * @param ui состояние экрана.
+ * @param onSideChange смена стороны индикатора.
+ * @param onAnchorChange смена вертикальной привязки индикатора.
+ * @param onOffsetChange смена отступа индикатора.
+ * @param onEnabledChange включение показа индикатора.
+ * @param onAutoShowOnRegenChange автопоказ индикатора при прожиге.
+ * @param onRegenStartNotificationChange уведомление о начале прожига.
+ * @param onRegenForecastChange показ прогноза прожига.
+ * @param onGearByteChange смена индекса байта селектора.
+ * @param onNoBatterySavingChange режим без экономии аккумулятора.
+ * @param onPowerAwareEconomyChange учёт питания.
+ * @param onMultiPidChange объединение запросов multi-PID.
+ * @param onColdStartThresholdChange порог холодного пуска.
+ * @param onAutoStartBackgroundChange автозапуск после загрузки.
+ * @param onRequestBluetoothPermissions запрос разрешений Bluetooth.
+ * @param onEnableBluetooth включение Bluetooth.
+ * @param onStartDiscovery запуск поиска устройств.
+ * @param onRefreshDevices обновление списка устройств.
+ * @param onConnect подключение к устройству.
+ * @param onDisconnect отключение.
+ * @param onInitialize инициализация адаптера.
+ * @param onRequestOverlayPermission запрос разрешения overlay.
+ * @param onRequestNotificationPermission запрос разрешения уведомлений.
+ * @param onRequestBatteryOptimization запрос отключения оптимизации батареи.
+ * @param onRequestUsageAccess запрос доступа к статистике использования.
+ * @param onExcludedPackagesChange смена списка программ-исключений.
+ */
 @Composable
 fun SettingsScreen(
     ui: UiState,
@@ -60,6 +95,8 @@ fun SettingsScreen(
     onRegenForecastChange: (Boolean) -> Unit,
     onGearByteChange: (Int) -> Unit,
     onNoBatterySavingChange: (Boolean) -> Unit,
+    onPowerAwareEconomyChange: (Boolean) -> Unit,
+    onMultiPidChange: (Boolean) -> Unit,
     onColdStartThresholdChange: (Int) -> Unit,
     onAutoStartBackgroundChange: (Boolean) -> Unit,
     onRequestBluetoothPermissions: () -> Unit,
@@ -108,6 +145,8 @@ fun SettingsScreen(
         SamplingCard(
             ui = ui,
             onNoBatterySavingChange = onNoBatterySavingChange,
+            onPowerAwareEconomyChange = onPowerAwareEconomyChange,
+            onMultiPidChange = onMultiPidChange,
             onColdStartThresholdChange = onColdStartThresholdChange,
         )
 
@@ -133,6 +172,18 @@ fun SettingsScreen(
     }
 }
 
+/**
+ * Карточка выбора и подключения адаптера ELM327.
+ *
+ * @param ui состояние экрана.
+ * @param onRequestBluetoothPermissions запрос разрешений Bluetooth.
+ * @param onEnableBluetooth включение Bluetooth.
+ * @param onStartDiscovery запуск поиска.
+ * @param onRefreshDevices обновление списка устройств.
+ * @param onConnect подключение к устройству.
+ * @param onDisconnect отключение.
+ * @param onInitialize инициализация адаптера.
+ */
 @Composable
 private fun AdapterCard(
     ui: UiState,
@@ -305,6 +356,13 @@ private fun AdapterCard(
     }
 }
 
+/**
+ * Карточка программ-исключений с выбором приложений через диалог.
+ *
+ * @param ui состояние экрана.
+ * @param onRequestUsageAccess запрос доступа к статистике использования.
+ * @param onExcludedPackagesChange смена списка исключений.
+ */
 @Composable
 private fun ProgramsCard(
     ui: UiState,
@@ -393,10 +451,21 @@ private fun ProgramsCard(
     }
 }
 
+/**
+ * Карточка режима опроса и экономии энергии, включая порог холодного пуска.
+ *
+ * @param ui состояние экрана.
+ * @param onNoBatterySavingChange режим без экономии аккумулятора.
+ * @param onPowerAwareEconomyChange учёт питания.
+ * @param onMultiPidChange объединение запросов multi-PID.
+ * @param onColdStartThresholdChange порог холодного пуска.
+ */
 @Composable
 private fun SamplingCard(
     ui: UiState,
     onNoBatterySavingChange: (Boolean) -> Unit,
+    onPowerAwareEconomyChange: (Boolean) -> Unit,
+    onMultiPidChange: (Boolean) -> Unit,
     onColdStartThresholdChange: (Int) -> Unit,
 ) {
     Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
@@ -418,6 +487,43 @@ private fun SamplingCard(
                 Switch(
                     checked = ui.settings.noBatterySaving,
                     onCheckedChange = onNoBatterySavingChange,
+                )
+            }
+
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("Учитывать питание", style = MaterialTheme.typography.bodyLarge)
+                    Text(
+                        text = "На зарядке параметры опрашиваются часто, без зарядки — экономия. " +
+                            "Ручной режим выше имеет приоритет.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Text(
+                        text = if (ui.pluggedIn) "Сейчас: на зарядке" else "Сейчас: от аккумулятора",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (ui.pluggedIn) Success else MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Switch(
+                    checked = ui.settings.powerAwareEconomy,
+                    onCheckedChange = onPowerAwareEconomyChange,
+                )
+            }
+
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("Использовать multi-PID", style = MaterialTheme.typography.bodyLarge)
+                    Text(
+                        text = "До 5 параметров в одном запросе. При ошибке адаптера — " +
+                            "повторный опрос по одному.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Switch(
+                    checked = ui.settings.multiPid,
+                    onCheckedChange = onMultiPidChange,
                 )
             }
 
@@ -447,6 +553,18 @@ private fun SamplingCard(
     }
 }
 
+/**
+ * Карточка настроек плавающего индикатора: показ, автоматика, положение и отступ.
+ *
+ * @param ui состояние экрана.
+ * @param onSideChange смена стороны.
+ * @param onAnchorChange смена вертикальной привязки.
+ * @param onOffsetChange смена отступа.
+ * @param onEnabledChange включение показа.
+ * @param onAutoShowOnRegenChange автопоказ при прожиге.
+ * @param onRegenStartNotificationChange уведомление о начале прожига.
+ * @param onRegenForecastChange показ прогноза.
+ */
 @Composable
 private fun OverlayCard(
     ui: UiState,
@@ -575,6 +693,12 @@ private fun OverlayCard(
     }
 }
 
+/**
+ * Карточка настройки байта положения селектора АКПП для Mode 21.
+ *
+ * @param ui состояние экрана.
+ * @param onGearByteChange смена индекса байта.
+ */
 @Composable
 private fun GearCard(ui: UiState, onGearByteChange: (Int) -> Unit) {
     val gearPosition = ui.mode22["gear_position"]?.display
@@ -645,6 +769,12 @@ private fun GearCard(ui: UiState, onGearByteChange: (Int) -> Unit) {
     }
 }
 
+/**
+ * Карточка автозапуска мониторинга после загрузки.
+ *
+ * @param ui состояние экрана.
+ * @param onAutoStartBackgroundChange смена настройки автозапуска.
+ */
 @Composable
 private fun AutoStartCard(ui: UiState, onAutoStartBackgroundChange: (Boolean) -> Unit) {
     Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
@@ -671,6 +801,14 @@ private fun AutoStartCard(ui: UiState, onAutoStartBackgroundChange: (Boolean) ->
     }
 }
 
+/**
+ * Карточка фоновых разрешений: overlay, уведомления, оптимизация батареи.
+ *
+ * @param ui состояние экрана.
+ * @param onRequestOverlayPermission запрос разрешения overlay.
+ * @param onRequestNotificationPermission запрос разрешения уведомлений.
+ * @param onRequestBatteryOptimization запрос отключения оптимизации батареи.
+ */
 @Composable
 private fun PermissionsCard(
     ui: UiState,
@@ -707,6 +845,14 @@ private fun PermissionsCard(
     }
 }
 
+/**
+ * Строка разрешения с названием, статусом и кнопкой запроса.
+ *
+ * @param title название разрешения.
+ * @param granted выдано ли разрешение.
+ * @param actionLabel текст кнопки запроса.
+ * @param onAction обработчик запроса.
+ */
 @Composable
 private fun PermissionRow(
     title: String,

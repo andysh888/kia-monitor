@@ -1,3 +1,8 @@
+/*
+ * Хранилище пользовательских настроек на основе SharedPreferences.
+ * Описывает модель OverlaySettings и синглтон SettingsRepository, который загружает
+ * настройки в StateFlow, сохраняет изменения и хранит адрес Bluetooth-устройства.
+ */
 package com.kiamonitor.app.settings
 
 import android.content.Context
@@ -15,6 +20,8 @@ data class OverlaySettings(
     val enabled: Boolean = true,
     val gearByteIndex: Int = 20,
     val noBatterySaving: Boolean = false,
+    val powerAwareEconomy: Boolean = true,
+    val multiPid: Boolean = true,
     val coldStartThresholdC: Int = 40,
     val autoShowOnRegen: Boolean = true,
     val autoStartBackground: Boolean = false,
@@ -34,6 +41,8 @@ object SettingsRepository {
     private const val KEY_GEAR_BYTE = "gear_byte_index"
     private const val KEY_GEAR_MIGRATED_B20 = "gear_b20_migrated"
     private const val KEY_NO_BATTERY_SAVING = "no_battery_saving"
+    private const val KEY_POWER_AWARE_ECONOMY = "power_aware_economy"
+    private const val KEY_MULTI_PID = "multi_pid"
     private const val KEY_COLD_START_THRESHOLD = "cold_start_threshold_c"
     private const val KEY_AUTO_SHOW_REGEN = "auto_show_on_regen"
     private const val KEY_AUTO_START_BACKGROUND = "auto_start_background"
@@ -46,6 +55,7 @@ object SettingsRepository {
     private val _settings = MutableStateFlow(OverlaySettings())
     val settings = _settings.asStateFlow()
 
+    /** Загружает настройки из SharedPreferences в StateFlow, выполняя миграцию индекса байта передачи. */
     fun init(context: Context) {
         if (::prefs.isInitialized) return
         prefs = context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
@@ -64,6 +74,8 @@ object SettingsRepository {
             enabled = prefs.getBoolean(KEY_ENABLED, true),
             gearByteIndex = prefs.getInt(KEY_GEAR_BYTE, 20).coerceIn(0, 27),
             noBatterySaving = prefs.getBoolean(KEY_NO_BATTERY_SAVING, false),
+            powerAwareEconomy = prefs.getBoolean(KEY_POWER_AWARE_ECONOMY, true),
+            multiPid = prefs.getBoolean(KEY_MULTI_PID, true),
             coldStartThresholdC = prefs.getInt(KEY_COLD_START_THRESHOLD, 40).coerceIn(-40, 120),
             autoShowOnRegen = prefs.getBoolean(KEY_AUTO_SHOW_REGEN, true),
             autoStartBackground = prefs.getBoolean(KEY_AUTO_START_BACKGROUND, false),
@@ -82,6 +94,10 @@ object SettingsRepository {
             prefs.edit().putString(KEY_DEVICE, value).apply()
         }
 
+    /**
+     * Применяет преобразование к текущим настройкам, нормализует значения и сохраняет их.
+     * @param transform функция изменения копии OverlaySettings
+     */
     fun update(transform: (OverlaySettings) -> OverlaySettings) {
         if (!::prefs.isInitialized) return
         val updated = transform(_settings.value).let {
@@ -99,6 +115,8 @@ object SettingsRepository {
             .putBoolean(KEY_ENABLED, updated.enabled)
             .putInt(KEY_GEAR_BYTE, updated.gearByteIndex)
             .putBoolean(KEY_NO_BATTERY_SAVING, updated.noBatterySaving)
+            .putBoolean(KEY_POWER_AWARE_ECONOMY, updated.powerAwareEconomy)
+            .putBoolean(KEY_MULTI_PID, updated.multiPid)
             .putInt(KEY_COLD_START_THRESHOLD, updated.coldStartThresholdC)
             .putBoolean(KEY_AUTO_SHOW_REGEN, updated.autoShowOnRegen)
             .putBoolean(KEY_AUTO_START_BACKGROUND, updated.autoStartBackground)
@@ -108,6 +126,7 @@ object SettingsRepository {
             .apply()
     }
 
+    /** Безопасно разбирает имя enum из настроек, возвращая fallback при ошибке или отсутствии значения. */
     private inline fun <reified T : Enum<T>> enumValue(value: String?, fallback: T): T =
         value?.let { runCatching { enumValueOf<T>(it) }.getOrNull() } ?: fallback
 }

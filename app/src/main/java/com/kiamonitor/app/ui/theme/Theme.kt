@@ -1,3 +1,8 @@
+/*
+ * Тёмная цветовая тема приложения.
+ * Содержит палитру акцентных и служебных цветов и Composable-обёртку KiaMonitorTheme,
+ * которая подключает тёмную схему Material 3.
+ */
 package com.kiamonitor.app.ui.theme
 
 import androidx.compose.material3.MaterialTheme
@@ -41,6 +46,11 @@ private val DarkColors = darkColorScheme(
     onErrorContainer = Color(0xFFFFDAD6),
 )
 
+/**
+ * Оборачивает содержимое в тёмную тему Material 3 с общей палитрой приложения.
+ *
+ * @param content содержимое, к которому применяется тема.
+ */
 @Composable
 fun KiaMonitorTheme(content: @Composable () -> Unit) {
     MaterialTheme(

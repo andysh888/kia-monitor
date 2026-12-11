@@ -1,3 +1,7 @@
+/*
+ * Хранилище последнего снимка телеметрии в StateFlow: потокобезопасное
+ * обновление состояния, слияние значений Mode 22 и флаг живого опроса.
+ */
 package com.kiamonitor.app.obd
 
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -25,10 +29,12 @@ object MonitorRepository {
     private val _snapshot = MutableStateFlow(MonitorSnapshot())
     val snapshot = _snapshot.asStateFlow()
 
+    /** Атомарно применяет функцию-преобразование к текущему снимку. */
     fun update(transform: (MonitorSnapshot) -> MonitorSnapshot) {
         _snapshot.update(transform)
     }
 
+    /** Добавляет значения Mode 22 в снимок (только с данными или отображаемым текстом) и обновляет время. */
     fun mergeMode22(values: Collection<Mode22Value>) {
         if (values.isEmpty()) return
         _snapshot.update { state ->
@@ -45,10 +51,12 @@ object MonitorRepository {
         }
     }
 
+    /** Устанавливает флаг активного живого опроса. */
     fun setLive(live: Boolean) {
         _snapshot.update { it.copy(isLive = live) }
     }
 
+    /** Сбрасывает снимок к начальному пустому состоянию. */
     fun clear() {
         _snapshot.value = MonitorSnapshot()
     }

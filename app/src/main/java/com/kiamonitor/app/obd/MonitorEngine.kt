@@ -1,9 +1,18 @@
+/*
+ * Движок опроса: циклично читает стандартные PID и Mode 21/22 приоритетными
+ * блоками, поддерживает multi-PID, отслеживает регенерацию DPF, копит средние
+ * между сохранениями и публикует состояние в MonitorRepository.
+ */
 package com.kiamonitor.app.obd
 
 import android.os.SystemClock
 import com.kiamonitor.app.data.HistoryDatabase
 import com.kiamonitor.app.data.RegenEvent
+import com.kiamonitor.app.data.RegenSanity
 import com.kiamonitor.app.data.SamplePoint
+import com.kiamonitor.app.settings.OverlaySettings
+import com.kiamonitor.app.settings.PowerPolicy
+import com.kiamonitor.app.settings.PowerState
 import com.kiamonitor.app.settings.SettingsRepository
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -18,13 +27,21 @@ import kotlinx.coroutines.sync.withLock
 object MonitorEngine {
 
     private const val TICK_MS = 60L
-    private const val WINDOW_MS = 60_000L
-    private const val REGEN_START_EGT_C = 450.0
+    private const val SAVE_INTERVAL_MS = 60_000L
     private const val REGEN_END_EGT_C = 430.0
-    private const val REGEN_DISTANCE_DROP_KM = 0.01
     private const val LOW_EGT_CONFIRMATIONS = 3
     private const val DEFAULT_REFERENCE_KM = 300.0
     private const val MAX_REMAINING_S = 3600L
+    private const val ECONOMY_CONFIRM_DELAY_MS = 1_000L
+
+    private val cumulativeKeys = setOf(
+        "odometer",
+        "distance_since_regen",
+        "distance_last_regen",
+        "fuel_since_regen",
+        "engine_run_time",
+        "regen_counter",
+    )
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val refreshMutex = Mutex()
@@ -40,6 +57,9 @@ object MonitorEngine {
     private var tcmDefinition: Mode22PidDefinition? = null
     private var lowEgtCount = 0
     private var coldStartChecked = false
+
+    private val regenDetector = RegenStartDetector()
+    private val averages = mutableMapOf<String, RunningAverage>()
 
     private var maxDpSinceRegenHpa: Double? = null
     private var referenceDistanceKm = DEFAULT_REFERENCE_KM
@@ -65,30 +85,10 @@ object MonitorEngine {
     private var latestEngineRunTimeS: Double? = null
     private var missedRegenChecked = false
 
-    private val dpWindow = MetricWindow()
-    private val egt1Window = MetricWindow()
-    private val egt2Window = MetricWindow()
-    private val sootWindow = MetricWindow()
-    private val coolantWindow = MetricWindow()
-    private val ambientWindow = MetricWindow()
-    private val oilWindow = MetricWindow()
-    private val atfWindow = MetricWindow()
-
-    private var nextGear = 0L
-    private var nextEd03 = 0L
-    private var nextSoot = 0L
-    private var nextDp = 0L
-    private var nextCoolant = 0L
-    private var nextAmbient = 0L
-    private var nextOil = 0L
-    private var nextBattery = 0L
-    private var nextSpeed = 0L
-    private var nextRunTime = 0L
-    private var nextSave = 0L
-
     val isRunning: Boolean
         get() = job?.isActive == true
 
+    /** Запускает фоновый цикл опроса, если он ещё не активен. */
     fun start() {
         if (job?.isActive == true) return
 
@@ -96,18 +96,8 @@ object MonitorEngine {
 
         job = scope.launch {
             MonitorRepository.setLive(true)
-            val mono = SystemClock.elapsedRealtime()
-            nextGear = mono
-            nextEd03 = mono
-            nextSoot = mono
-            nextDp = mono
-            nextCoolant = mono
-            nextAmbient = mono
-            nextOil = mono
-            nextBattery = mono
-            nextSpeed = mono
-            nextRunTime = mono
-            nextSave = mono + saveInterval(SettingsRepository.settings.value.noBatterySaving)
+            var nextPollAt = SystemClock.elapsedRealtime()
+            var nextSaveAt = nextPollAt + SAVE_INTERVAL_MS
 
             try {
                 while (isActive) {
@@ -118,70 +108,26 @@ object MonitorEngine {
 
                     val settings = SettingsRepository.settings.value
                     GearSelector.byteIndex = settings.gearByteIndex
-                    val noEconomy = settings.noBatterySaving
-                    val monoNow = SystemClock.elapsedRealtime()
-                    val wallNow = System.currentTimeMillis()
+                    val now = SystemClock.elapsedRealtime()
 
                     when {
-                        monoNow >= nextGear -> {
-                            pollGear()
-                            nextGear = monoNow + gearInterval()
+                        now >= nextPollAt -> {
+                            val mode = currentMode(settings)
+                            val block = PollScheduler.nextBlock(mode)
+                            pollBlock(block, mode, settings)
+                            publishRegenState()
+                            val finishedAt = SystemClock.elapsedRealtime()
+                            val nextMode = currentMode(SettingsRepository.settings.value)
+                            nextPollAt = finishedAt + PollScheduler.intervalMs(nextMode)
                         }
 
-                        monoNow >= nextEd03 -> {
-                            pollEgt(wallNow)
-                            nextEd03 = monoNow + egtInterval(noEconomy)
-                        }
-
-                        monoNow >= nextSoot -> {
-                            pollSoot()
-                            nextSoot = monoNow + sootInterval(noEconomy)
-                        }
-
-                        monoNow >= nextDp -> {
-                            pollDp(wallNow)
-                            nextDp = monoNow + dpInterval(noEconomy)
-                        }
-
-                        monoNow >= nextCoolant -> {
-                            pollStandard(0x05, "coolant_temp", "Охлаждающая жидкость")
-                            nextCoolant = monoNow + slowInterval(noEconomy)
-                        }
-
-                        monoNow >= nextAmbient -> {
-                            pollStandard(0x46, "ambient_temp", "Температура воздуха")
-                            nextAmbient = monoNow + slowInterval(noEconomy)
-                        }
-
-                        monoNow >= nextOil -> {
-                            pollOil()
-                            nextOil = monoNow + oilInterval(noEconomy)
-                        }
-
-                        monoNow >= nextBattery -> {
-                            pollBattery()
-                            nextBattery = monoNow + batteryInterval(noEconomy)
-                        }
-
-                        monoNow >= nextSpeed -> {
-                            pollStandard(0x0D, "speed", "Скорость")
-                            nextSpeed = monoNow + slowInterval(noEconomy)
-                        }
-
-                        monoNow >= nextRunTime -> {
-                            pollStandard(0x7F, "engine_run_time", "Время работы двигателя")
-                            nextRunTime = monoNow + slowInterval(noEconomy)
-                        }
-
-                        monoNow >= nextSave -> {
-                            saveSample(wallNow)
-                            nextSave = monoNow + saveInterval(noEconomy)
+                        now >= nextSaveAt -> {
+                            saveSample(System.currentTimeMillis())
+                            nextSaveAt = SystemClock.elapsedRealtime() + SAVE_INTERVAL_MS
                         }
 
                         else -> delay(TICK_MS)
                     }
-
-                    publishRegenState()
                 }
             } finally {
                 MonitorRepository.setLive(false)
@@ -189,6 +135,7 @@ object MonitorEngine {
         }
     }
 
+    /** Останавливает цикл опроса, сбрасывает флаг live и оценщик ETA. */
     fun stop() {
         job?.cancel()
         job = null
@@ -196,6 +143,7 @@ object MonitorEngine {
         RegenEtaEstimator.reset()
     }
 
+    /** Один разовый опрос основных PID и Mode 22 с публикацией снимка (для ручного обновления). */
     suspend fun refreshOnce() {
         if (ObdController.state.value !is ConnectionState.Connected) return
 
@@ -235,144 +183,197 @@ object MonitorEngine {
         }
     }
 
-    private suspend fun pollGear() {
-        val cached = tcmDefinition
-        if (cached != null) {
-            val result = ObdController.readMode22(cached)
-            if (result != null && result.supported) {
-                applyGearResult(result)
-                return
-            }
-            tcmDefinition = null
+    /** Определяет режим опроса по регенерации и питанию. */
+    private fun currentMode(settings: OverlaySettings): PollMode = when {
+        regenActive -> PollMode.REGEN
+        PowerPolicy.noBatterySaving(settings, PowerState.plugged.value) ->
+            PollMode.NORMAL_NETWORK
+
+        else -> PollMode.NORMAL_BATTERY
+    }
+
+    /** Выполняет один блок: multi-PID или одиночные запросы, затем применяет значения. */
+    private suspend fun pollBlock(
+        block: PollBlock,
+        mode: PollMode,
+        settings: OverlaySettings,
+    ) {
+        val requests = resolveRequests(block)
+        if (requests.isEmpty()) return
+
+        val responses = if (settings.multiPid) {
+            ObdController.readMulti(requests)
+        } else {
+            requests.flatMap { ObdController.readMulti(listOf(it)) }
         }
 
-        for (definition in Mode22Registry.tcmCandidates) {
-            val result = ObdController.readMode22(definition) ?: continue
-            if (result.supported) {
-                tcmDefinition = definition
-                applyGearResult(result)
-                return
-            }
-        }
-    }
+        val values = mutableListOf<Mode22Value>()
+        val readings = mutableMapOf<Int, PidReading>()
 
-    private fun applyGearResult(result: Mode22Result) {
-        updateLatest(result.values)
-        MonitorRepository.mergeMode22(result.values)
-        val now = System.currentTimeMillis()
-        latestAtf?.let { atfWindow.add(now, it) }
-    }
-
-    private suspend fun pollEgt(wall: Long) {
-        val result = ObdController.readMode22(Mode22Registry.dpfEgt) ?: return
-        updateLatest(result.values)
-        MonitorRepository.mergeMode22(result.values)
-
-        latestEgt1?.let { egt1Window.add(wall, it) }
-        latestEgt2?.let { egt2Window.add(wall, it) }
-        checkMissedRegen(wall)
-        handleColdStart()
-        handleRegen(wall)
-
-        if (regenActive) {
-            val counter = latestCounter
-            if (counter != lastCounterValue) {
-                val startTs = regenStartTs
-                val elapsed = if (startTs != null) {
-                    ((wall - startTs) / 1000).coerceAtLeast(0)
-                } else {
-                    0
-                }
-                currentRegenId?.let { id ->
-                    HistoryDatabase.insertRegenCounter(id, wall, elapsed, counter)
-                }
-                lastCounterValue = counter
-            }
-        }
-    }
-
-    private suspend fun pollSoot() {
-        val result = ObdController.readMode22(Mode22Registry.sootMass) ?: return
-        updateLatest(result.values)
-        MonitorRepository.mergeMode22(result.values)
-        val now = System.currentTimeMillis()
-        latestSootG?.let { sootWindow.add(now, it) }
-    }
-
-    private suspend fun pollDp(wall: Long) {
-        val result = ObdController.readMode22(Mode22Registry.dpfPressure) ?: return
-        updateLatest(result.values)
-        MonitorRepository.mergeMode22(result.values)
-
-        val dp = latestDp ?: return
-        dpWindow.add(wall, dp)
-        maxDpSinceRegenHpa = maxOf(maxDpSinceRegenHpa ?: dp, dp)
-    }
-
-    private suspend fun pollOil() {
-        val now = System.currentTimeMillis()
-        val result = ObdController.readMode22(Mode22Registry.engineOil)
-        if (result != null) {
-            updateLatest(result.values)
-            MonitorRepository.mergeMode22(result.values)
-        }
-
-        val ed02Value = latestOil
-        if (ed02Value == null || ed02Value < -40.0 || ed02Value > 200.0) {
-            val reading = ObdController.readPid(0x5C)
-            val standardValue = reading?.value
-            if (standardValue != null) {
-                latestOil = standardValue
-                MonitorRepository.mergeMode22(
-                    listOf(
-                        Mode22Value(
-                            key = "oil_temp",
-                            name = "Температура масла",
-                            value = standardValue,
-                            unit = "°C",
-                        ),
-                    ),
+        for (response in responses) {
+            val data = response.data ?: continue
+            val request = response.request
+            if (request.service == 0x01) {
+                val value = PidRegistry.decode(request.pid, data) ?: continue
+                val reading = PidReading(
+                    pid = request.pid,
+                    name = PidRegistry.displayName(request.pid),
+                    value = value,
+                    unit = PidRegistry.displayUnit(request.pid),
+                    rawHex = Elm327Parser.bytesToHex(data),
                 )
+                readings[request.pid] = reading
+                val key = block.parameters
+                    .firstOrNull { it.mode01Pid == request.pid }
+                    ?.mode01Key
+                    ?: continue
+                values += Mode22Value(
+                    key = key,
+                    name = PidRegistry.displayName(request.pid),
+                    value = value,
+                    unit = PidRegistry.displayUnit(request.pid),
+                )
+            } else {
+                val definition = request.mode22Definition ?: continue
+                values += definition.decode(data)
             }
         }
 
-        latestOil?.let { oilWindow.add(now, it) }
-    }
+        applyValues(values, readings)
+        applyOilFallback(block)
 
-    private suspend fun pollBattery() {
-        val result = ObdController.readMode22(Mode22Registry.batterySensor) ?: return
-        updateLatest(result.values)
-        MonitorRepository.mergeMode22(result.values)
-    }
-
-    private suspend fun pollStandard(pid: Int, key: String, name: String) {
-        val reading = ObdController.readPid(pid) ?: return
-        val value = reading.value ?: return
-
-        MonitorRepository.mergeMode22(
-            listOf(Mode22Value(key, name, value, reading.unit)),
-        )
-        MonitorRepository.update { it.copy(readings = it.readings + (pid to reading)) }
-
-        when (pid) {
-            0x05 -> {
-                latestCoolant = value
-                coolantWindow.add(System.currentTimeMillis(), value)
-            }
-
-            0x46 -> {
-                latestAmbient = value
-                ambientWindow.add(System.currentTimeMillis(), value)
-            }
-
-            0x0D -> latestSpeedKmh = value
-            0x7F -> latestEngineRunTimeS = value
-        }
-        if (pid == 0x05) {
+        if (block.parameters.any { it.id == PollRegistry.egt.id }) {
+            afterEgtPoll(System.currentTimeMillis(), mode)
+        } else if (block.parameters.any { it.id == PollRegistry.coolant.id }) {
             handleColdStart()
         }
     }
 
+    /** Разрешает TCM-кандидатов и превращает параметры блока в конкретные запросы. */
+    private suspend fun resolveRequests(block: PollBlock): List<ObdRequest> =
+        block.parameters.mapNotNull { parameter ->
+            if (parameter.mode01Pid != null) {
+                parameter.request()
+            } else {
+                val definition = resolveDefinition(parameter) ?: return@mapNotNull null
+                parameter.request(definition)
+            }
+        }
+
+    /** Возвращает рабочий вариант PID TCM, запоминая его на сессию. */
+    private suspend fun resolveDefinition(parameter: PollParameter): Mode22PidDefinition? {
+        if (parameter.mode22Candidates.size == 1) return parameter.mode22Candidates.first()
+
+        tcmDefinition?.let { return it }
+        for (candidate in parameter.mode22Candidates) {
+            val result = ObdController.readMode22(candidate) ?: continue
+            if (result.supported) {
+                tcmDefinition = candidate
+                applyValues(result.values)
+                return candidate
+            }
+        }
+        return null
+    }
+
+    /** Применяет декодированные значения, обновляет снимок и накопительные средние. */
+    private fun applyValues(
+        values: List<Mode22Value>,
+        readings: Map<Int, PidReading> = emptyMap(),
+    ) {
+        if (values.isNotEmpty()) {
+            updateLatest(values)
+            MonitorRepository.mergeMode22(values)
+            for (value in values) {
+                val numeric = value.value ?: continue
+                if (value.key in cumulativeKeys) continue
+                averages.getOrPut(value.key) { RunningAverage() }.add(numeric)
+            }
+        }
+        if (readings.isNotEmpty()) {
+            MonitorRepository.update { it.copy(readings = it.readings + readings) }
+        }
+    }
+
+    /** Если ED02 вернул недостоверное значение, читает стандартный PID 0x5C. */
+    private suspend fun applyOilFallback(block: PollBlock) {
+        if (block.parameters.none { it.id == PollRegistry.oil.id }) return
+        val oil = latestOil
+        if (oil != null && oil >= -40.0 && oil <= 200.0) return
+
+        val reading = ObdController.readPid(0x5C) ?: return
+        val value = reading.value ?: return
+        applyValues(
+            listOf(Mode22Value("oil_temp", "Температура масла", value, "°C")),
+            mapOf(0x5C to reading),
+        )
+    }
+
+    /** После ED03: пропущенная регенерация, холодный старт, счётчик и старт/конец прожига. */
+    private suspend fun afterEgtPoll(wall: Long, mode: PollMode) {
+        checkMissedRegen(wall)
+        handleColdStart()
+
+        if (regenActive) {
+            updateRegenCounter(wall)
+            handleRegenEnd(wall)
+        } else {
+            evaluateRegenStart(wall, mode)
+        }
+    }
+
+    /** Проверяет условия старта, при необходимости делает две внеочередные проверки на батарее. */
+    private suspend fun evaluateRegenStart(wall: Long, mode: PollMode) {
+        val previousDistance = lastDistanceKm
+        when (regenDetector.onReading(latestEgt2, latestDistanceKm, mode)) {
+            RegenStartDetector.Decision.START -> {
+                startRegen(wall, latestDistanceKm, previousDistance)
+            }
+
+            RegenStartDetector.Decision.NEEDS_ECONOMY_CHECK -> {
+                val first = readEgtSample()
+                delay(ECONOMY_CONFIRM_DELAY_MS)
+                val second = readEgtSample()
+                if (regenDetector.confirmEconomy(first, second) && !regenActive) {
+                    startRegen(
+                        wall = System.currentTimeMillis(),
+                        currentDistanceKm = second.distanceKm,
+                        previousDistanceKm = first.distanceKm,
+                    )
+                }
+            }
+
+            RegenStartDetector.Decision.NONE -> Unit
+        }
+
+        latestDistanceKm?.let { lastDistanceKm = it }
+    }
+
+    /** Дополнительное чтение ED03 для двухшаговой проверки на батарее. */
+    private suspend fun readEgtSample(): RegenStartDetector.Sample {
+        val result = ObdController.readMode22(Mode22Registry.dpfEgt)
+        if (result != null) applyValues(result.values)
+        return RegenStartDetector.Sample(latestEgt2, latestDistanceKm)
+    }
+
+    /** Записывает изменение счётчика регенерации для активного события. */
+    private fun updateRegenCounter(wall: Long) {
+        val counter = latestCounter
+        if (counter == lastCounterValue) return
+
+        val startTs = regenStartTs
+        val elapsed = if (startTs != null) {
+            ((wall - startTs) / 1000).coerceAtLeast(0)
+        } else {
+            0
+        }
+        currentRegenId?.let { id ->
+            HistoryDatabase.insertRegenCounter(id, wall, elapsed, counter)
+        }
+        lastCounterValue = counter
+    }
+
+    /** Раскладывает значения Mode 22 по полям последних отсчётов по ключам. */
     private fun updateLatest(values: List<Mode22Value>) {
         for (value in values) {
             when (value.key) {
@@ -399,6 +400,7 @@ object MonitorEngine {
         }
     }
 
+    /** Один раз за сессию фиксирует холодный старт по порогу температуры ОЖ/ATF и одометру. */
     private fun handleColdStart() {
         if (coldStartChecked) return
         val coolant = latestCoolant ?: return
@@ -419,6 +421,7 @@ object MonitorEngine {
         coldStartChecked = true
     }
 
+    /** Детектирует пропущенную регенерацию по падению пробега и записывает оценочное событие. */
     private fun checkMissedRegen(wall: Long) {
         if (missedRegenChecked) return
         missedRegenChecked = true
@@ -442,6 +445,7 @@ object MonitorEngine {
             else -> lastDistance + currentDistance
         }
         if (distanceSincePrev <= 0.0) return
+        if (RegenSanity.isAnomalousRegen(distanceSincePrev)) return
 
         if (last.isRegen || last.regenState) {
             maxDpSinceRegenHpa = latestDp
@@ -454,6 +458,10 @@ object MonitorEngine {
         val stats = HistoryDatabase.regenStats(
             HistoryDatabase.lastCompletedRegenEndTs() ?: 0L,
             wall,
+        )
+        val coldStartsSincePrev = HistoryDatabase.coldStartsBetweenOdometer(
+            HistoryDatabase.lastCompletedRegenEndOdometer(),
+            regenOdometer,
         )
 
         HistoryDatabase.insertRegenEvent(
@@ -476,67 +484,61 @@ object MonitorEngine {
                 startDistanceKm = distanceSincePrev,
                 avgSpeedKmh = stats?.avgSpeedKmh,
                 engineRunTimeS = latestEngineRunTimeS,
+                coldStartsSincePrev = coldStartsSincePrev,
                 isEstimated = true,
             ),
         )
 
         maxDpSinceRegenHpa = latestDp
-        saveSample(wall)
     }
 
-    private fun handleRegen(wall: Long) {
-        val egt2 = latestEgt2
-        val distance = latestDistanceKm
-
-        if (!regenActive) {
-            val byTemperature = egt2 != null && egt2 > REGEN_START_EGT_C
-            val byDistance = distance != null &&
-                lastDistanceKm != null &&
-                distance < lastDistanceKm!! - REGEN_DISTANCE_DROP_KM
-
-            if (byTemperature || byDistance) {
-                startRegen(wall, distance)
-            }
+    /** Отслеживает конец регенерации по снижению EGT2. */
+    private fun handleRegenEnd(wall: Long) {
+        val egt2 = latestEgt2 ?: return
+        if (egt2 < REGEN_END_EGT_C) {
+            lowEgtCount++
         } else {
-            if (egt2 != null && egt2 < REGEN_END_EGT_C) {
-                lowEgtCount++
-            } else {
-                lowEgtCount = 0
-            }
-
-            if (lowEgtCount >= LOW_EGT_CONFIRMATIONS) {
-                endRegen(wall)
-            }
+            lowEgtCount = 0
         }
 
-        if (distance != null) {
-            lastDistanceKm = distance
+        if (lowEgtCount >= LOW_EGT_CONFIRMATIONS) {
+            endRegen(wall)
         }
     }
 
-    private fun startRegen(wall: Long, currentDistanceKm: Double?) {
-        val previousDistance = lastDistanceKm
+    /** Фиксирует старт регенерации, создаёт событие с накопленной статистикой. */
+    private fun startRegen(
+        wall: Long,
+        currentDistanceKm: Double?,
+        previousDistanceKm: Double? = lastDistanceKm,
+    ) {
         val startDistance = if (
             currentDistanceKm != null &&
-            previousDistance != null &&
-            currentDistanceKm < previousDistance
+            previousDistanceKm != null &&
+            currentDistanceKm < previousDistanceKm
         ) {
-            previousDistance
+            previousDistanceKm
         } else {
             currentDistanceKm
         }
+        val startOdometer = latestOdometerKm
 
         regenActive = true
         regenStartTs = wall
         regenStartDistanceKm = startDistance
-        regenStartOdometerKm = latestOdometerKm
+        regenStartOdometerKm = startOdometer
         lowEgtCount = 0
+        regenDetector.reset()
 
         val fromTs = HistoryDatabase.lastCompletedRegenEndTs() ?: 0L
         val stats = HistoryDatabase.regenStats(fromTs, wall)
         val lastSample = HistoryDatabase.lastSample()
         val sootStart = listOfNotNull(lastSample?.sootG, latestSootG).maxOrNull()
         val previousRegenState = lastSample?.let { it.isRegen || it.regenState } == true
+        val coldStartsSincePrev = HistoryDatabase.coldStartsBetweenOdometer(
+            HistoryDatabase.lastCompletedRegenEndOdometer(),
+            startOdometer,
+        )
 
         val id = if (previousRegenState) {
             -1L
@@ -545,7 +547,7 @@ object MonitorEngine {
                 RegenEvent(
                     startTs = wall,
                     endTs = null,
-                    startOdometerKm = latestOdometerKm,
+                    startOdometerKm = startOdometer,
                     endOdometerKm = null,
                     distanceSincePrevKm = startDistance,
                     sootStartG = sootStart,
@@ -565,6 +567,7 @@ object MonitorEngine {
                     startDistanceKm = startDistance,
                     avgSpeedKmh = stats?.avgSpeedKmh,
                     engineRunTimeS = latestEngineRunTimeS,
+                    coldStartsSincePrev = coldStartsSincePrev,
                 ),
             )
         }
@@ -576,13 +579,10 @@ object MonitorEngine {
         }
 
         maxDpSinceRegenHpa = latestDp
-        saveSample(wall)
-
-        nextGear = SystemClock.elapsedRealtime()
-        nextSoot = SystemClock.elapsedRealtime()
         updateReferenceDistance()
     }
 
+    /** Завершает активную регенерацию: закрывает событие, сбрасывает флаги и обновляет эталон. */
     private fun endRegen(wall: Long) {
         val startTs = regenStartTs ?: return
         val duration = ((wall - startTs) / 1000).coerceAtLeast(0)
@@ -606,41 +606,45 @@ object MonitorEngine {
         currentRegenId = null
         lastCounterValue = null
         lowEgtCount = 0
+        regenDetector.reset()
         updateReferenceDistance()
     }
 
+    /** Пишет сэмпл из накопленных средних и сбрасывает аккумуляторы. */
     private fun saveSample(wall: Long) {
-        val dp = dpWindow.average(wall, WINDOW_MS) ?: latestDp
-        val egt2 = egt2Window.average(wall, WINDOW_MS) ?: latestEgt2
-
         HistoryDatabase.insertSample(
             SamplePoint(
                 ts = wall,
                 odometerKm = latestOdometerKm,
                 distanceSinceRegenKm = latestDistanceKm,
-                sootG = sootWindow.average(wall, WINDOW_MS) ?: latestSootG,
-                dpHpa = dp,
-                egt1C = egt1Window.average(wall, WINDOW_MS) ?: latestEgt1,
-                egt2C = egt2,
-                coolantC = coolantWindow.average(wall, WINDOW_MS) ?: latestCoolant,
-                oilC = oilWindow.average(wall, WINDOW_MS) ?: latestOil,
-                atfC = atfWindow.average(wall, WINDOW_MS) ?: latestAtf,
-                ambientC = ambientWindow.average(wall, WINDOW_MS) ?: latestAmbient,
+                sootG = averaged("soot_mass", latestSootG),
+                dpHpa = averaged("dpf_dp", latestDp),
+                egt1C = averaged("egt1", latestEgt1),
+                egt2C = averaged("egt2", latestEgt2),
+                coolantC = averaged("coolant_temp", latestCoolant),
+                oilC = averaged("oil_temp", latestOil),
+                atfC = averaged("atf_temp", latestAtf),
+                ambientC = averaged("ambient_temp", latestAmbient),
                 fuelSinceRegenL = latestFuelL,
                 regenCounter = latestCounter,
                 gearRaw = latestGearRaw,
-                batteryCurrentA = latestBatteryCurrentA,
-                batteryVoltageV = latestBatteryVoltageV,
-                batterySoc = latestBatterySoc,
-                batterySoh = latestBatterySoh,
-                speedKmh = latestSpeedKmh,
+                batteryCurrentA = averaged("battery_current", latestBatteryCurrentA),
+                batteryVoltageV = averaged("battery_voltage", latestBatteryVoltageV),
+                batterySoc = averaged("battery_soc", latestBatterySoc),
+                batterySoh = averaged("battery_soh", latestBatterySoh),
+                speedKmh = averaged("speed", latestSpeedKmh),
                 engineRunTimeS = latestEngineRunTimeS,
                 isRegen = regenActive,
                 regenState = regenActive,
             ),
         )
+        averages.values.forEach { it.reset() }
     }
 
+    private fun averaged(key: String, fallback: Double?): Double? =
+        averages[key]?.average ?: fallback
+
+    /** Вычисляет прогресс/остаток регенерации и публикует состояние в MonitorRepository. */
     private fun publishRegenState() {
         val startTs = regenStartTs
         val startDistance = regenStartDistanceKm
@@ -689,6 +693,7 @@ object MonitorEngine {
         }
     }
 
+    /** Пересчитывает эталонный пробег регенерации по среднему последних завершённых событий. */
     private fun updateReferenceDistance() {
         val distances = HistoryDatabase.recentRegenDistances(3)
         referenceDistanceKm = if (distances.isEmpty()) {
@@ -698,6 +703,7 @@ object MonitorEngine {
         }
     }
 
+    /** Сбрасывает всё состояние сессии: последние значения, средние, флаги и счётчики. */
     private fun resetSession() {
         regenActive = false
         regenStartTs = null
@@ -710,6 +716,8 @@ object MonitorEngine {
         missedRegenChecked = false
         lowEgtCount = 0
         coldStartChecked = false
+        regenDetector.reset()
+        PollScheduler.reset()
 
         latestOdometerKm = null
         latestDistanceKm = null
@@ -731,73 +739,13 @@ object MonitorEngine {
         latestSpeedKmh = null
         latestEngineRunTimeS = null
 
-        dpWindow.clear()
-        egt1Window.clear()
-        egt2Window.clear()
-        sootWindow.clear()
-        coolantWindow.clear()
-        ambientWindow.clear()
-        oilWindow.clear()
-        atfWindow.clear()
+        averages.values.forEach { it.reset() }
+        averages.clear()
 
         referenceDistanceKm = DEFAULT_REFERENCE_KM
         updateReferenceDistance()
         maxDpSinceRegenHpa = HistoryDatabase.maxDpSince(
             HistoryDatabase.lastRegenStartTs() ?: 0L,
         )
-    }
-
-    private fun gearInterval(): Long = if (regenActive) 300L else 2_000L
-
-    private fun egtInterval(noEconomy: Boolean): Long = when {
-        regenActive -> 1_000L
-        noEconomy -> 2_000L
-        else -> 30_000L
-    }
-
-    private fun sootInterval(noEconomy: Boolean): Long = when {
-        regenActive -> 1_000L
-        noEconomy -> 2_000L
-        else -> 60_000L
-    }
-
-    private fun dpInterval(noEconomy: Boolean): Long =
-        if (noEconomy) 2_000L else 30_000L
-
-    private fun slowInterval(noEconomy: Boolean): Long =
-        if (noEconomy) 2_000L else 60_000L
-
-    private fun oilInterval(noEconomy: Boolean): Long =
-        if (noEconomy) 2_000L else 10_000L
-
-    private fun batteryInterval(noEconomy: Boolean): Long =
-        if (noEconomy) 2_000L else 10_000L
-
-    private fun saveInterval(noEconomy: Boolean): Long =
-        if (noEconomy) 30_000L else 60_000L
-
-    private class MetricWindow {
-        private val values = ArrayDeque<Pair<Long, Double>>()
-
-        fun add(ts: Long, value: Double) {
-            values.addLast(ts to value)
-            prune(ts)
-        }
-
-        fun average(now: Long, windowMs: Long): Double? {
-            prune(now)
-            val recent = values.filter { now - it.first <= windowMs }
-            return if (recent.isEmpty()) null else recent.map { it.second }.average()
-        }
-
-        fun clear() {
-            values.clear()
-        }
-
-        private fun prune(now: Long) {
-            while (values.isNotEmpty() && now - values.first().first > 10 * 60_000L) {
-                values.removeFirst()
-            }
-        }
     }
 }

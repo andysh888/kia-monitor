@@ -1,3 +1,8 @@
+/*
+ * Транспорт обмена с адаптером: интерфейс ObdTransport и реализация
+ * через Bluetooth SPP — подключение, запись команды, чтение ответа
+ * до '>' с таймаутом, фоновый поток чтения и корректное отключение.
+ */
 package com.kiamonitor.app.obd
 
 import android.annotation.SuppressLint
@@ -17,8 +22,14 @@ import java.util.concurrent.TimeoutException
 
 interface ObdTransport {
     val isConnected: Boolean
+
+    /** Устанавливает соединение с устройством и возвращает результат операции. */
     suspend fun connect(device: BluetoothDevice): Result<Unit>
+
+    /** Отправляет команду и ждёт ответ адаптера с заданным таймаутом. */
     suspend fun request(command: String, timeoutMs: Long): String
+
+    /** Закрывает соединение и освобождает ресурсы. */
     suspend fun disconnect()
 }
 
@@ -41,6 +52,7 @@ class BluetoothSppTransport(
     private val incoming = LinkedBlockingQueue<Int>()
     private var readerThread: Thread? = null
 
+    /** Подключается по SPP, перебирая несколько способов открытия RFCOMM-канала. */
     @SuppressLint("MissingPermission")
     override suspend fun connect(device: BluetoothDevice): Result<Unit> = withContext(Dispatchers.IO) {
         disconnect()
@@ -73,6 +85,7 @@ class BluetoothSppTransport(
         Result.failure(lastError ?: IOException("Не удалось открыть RFCOMM-канал"))
     }
 
+    /** Отправляет команду с CR и собирает ответ до символа '>' или истечения таймаута. */
     override suspend fun request(command: String, timeoutMs: Long): String = withContext(Dispatchers.IO) {
         val activeSocket = socket ?: throw IOException("Адаптер не подключён")
         if (!isConnected) throw IOException("Соединение потеряно")
@@ -99,6 +112,7 @@ class BluetoothSppTransport(
         builder.toString()
     }
 
+    /** Закрывает сокет, останавливает поток чтения и очищает очередь входящих байтов. */
     override suspend fun disconnect() = withContext(Dispatchers.IO) {
         isConnected = false
         val current = socket
@@ -112,6 +126,7 @@ class BluetoothSppTransport(
         incoming.clear()
     }
 
+    /** Запускает фоновый поток, который читает сокет и складывает байты в очередь. */
     @SuppressLint("MissingPermission")
     private fun startReader(activeSocket: BluetoothSocket) {
         val thread = Thread {
@@ -137,6 +152,7 @@ class BluetoothSppTransport(
         thread.start()
     }
 
+    /** Создаёт RFCOMM-сокет на канале 1 через скрытый метод для нестабильных адаптеров. */
     private fun createChannelOneSocket(device: BluetoothDevice): BluetoothSocket {
         val method = device.javaClass.getMethod(
             "createRfcommSocket",
@@ -145,6 +161,7 @@ class BluetoothSppTransport(
         return method.invoke(device, 1) as BluetoothSocket
     }
 
+    /** Выполняет connect в отдельном потоке, ограничивая ожидание таймаутом и закрывая сокет при просрочке. */
     @SuppressLint("MissingPermission")
     private fun connectWithTimeout(bluetoothSocket: BluetoothSocket, timeoutMs: Long) {
         val executor = Executors.newSingleThreadExecutor()

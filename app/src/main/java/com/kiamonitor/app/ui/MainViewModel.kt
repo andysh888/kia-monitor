@@ -1,3 +1,9 @@
+/*
+ * Основная модель представления экрана.
+ * Хранит UiState и связывает UI с OBD-контроллером, движком мониторинга, репозиториями
+ * настроек и истории: подписывается на состояние подключения, снимки параметров, настройки
+ * и питание, управляет Bluetooth-устройствами, разрешениями, вкладками, логом и сервисом.
+ */
 package com.kiamonitor.app.ui
 
 import android.Manifest
@@ -37,6 +43,7 @@ import com.kiamonitor.app.service.MonitorService
 import com.kiamonitor.app.settings.OverlayAnchor
 import com.kiamonitor.app.settings.OverlaySettings
 import com.kiamonitor.app.settings.OverlaySide
+import com.kiamonitor.app.settings.PowerState
 import com.kiamonitor.app.settings.SettingsRepository
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -77,6 +84,7 @@ data class UiState(
     val log: List<LogEntry> = emptyList(),
     val message: String? = null,
     val settings: OverlaySettings = OverlaySettings(),
+    val pluggedIn: Boolean = false,
     val overlayPermission: Boolean = false,
     val notificationPermission: Boolean = false,
     val batteryOptimizationIgnored: Boolean = false,
@@ -141,6 +149,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
         viewModelScope.launch {
+            PowerState.plugged.collect { plugged ->
+                _ui.update { it.copy(pluggedIn = plugged) }
+            }
+        }
+        viewModelScope.launch {
             var staleForMs = 0L
             while (true) {
                 delay(5_000L)
@@ -173,6 +186,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    /** Загружает последние сохранённые значения из истории, пока нет подключения. */
     private fun loadLastKnownValues() {
         viewModelScope.launch(Dispatchers.IO) {
             if (ObdController.state.value is ConnectionState.Connected) return@launch
@@ -218,6 +232,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    /**
+     * Переключает активную вкладку и при необходимости подгружает историю.
+     *
+     * @param index индекс вкладки.
+     */
     fun selectTab(index: Int) {
         _ui.update { it.copy(tab = index) }
         if (index == 1 || index == 2) {
@@ -225,6 +244,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    /** Загружает из базы выборки сажи, холодных пусков и событий прожига. */
     fun loadHistory() {
         viewModelScope.launch(Dispatchers.IO) {
             val samples = HistoryDatabase.samples()
@@ -240,6 +260,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    /**
+     * Возвращает набор разрешений Bluetooth, необходимых для текущей версии Android.
+     *
+     * @return массив запрашиваемых разрешений.
+     */
     fun requiredPermissions(): Array<String> =
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             arrayOf(
@@ -253,6 +278,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             )
         }
 
+    /** Перечитывает статусы разрешений: overlay, уведомления, батарея, статистика использования. */
     fun refreshPermissions() {
         val context = getApplication<Application>()
         val overlay = Settings.canDrawOverlays(context)
@@ -283,10 +309,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    /** Обновляет сохранённый MAC-адрес адаптера в состоянии UI. */
     fun refreshSavedDevice() {
         _ui.update { it.copy(savedDeviceAddress = SettingsRepository.deviceAddress) }
     }
 
+    /** Загружает список установленных приложений для выбора исключений. */
     fun loadInstalledApps() {
         viewModelScope.launch(Dispatchers.IO) {
             val context = getApplication<Application>()
@@ -304,10 +332,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    /**
+     * Сохраняет набор пакетов-исключений, при открытии которых мониторинг приостанавливается.
+     *
+     * @param packages набор имён пакетов.
+     */
     fun setExcludedPackages(packages: Set<String>) {
         SettingsRepository.update { it.copy(excludedPackages = packages) }
     }
 
+    /** Обновляет состояние Bluetooth и список сопряжённых устройств. */
     @SuppressLint("MissingPermission")
     fun refreshDevices() {
         val granted = hasPermissions()
@@ -347,6 +381,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    /** Запускает поиск новых Bluetooth-устройств и регистрирует приёмник результатов. */
     @SuppressLint("MissingPermission")
     fun startDiscovery() {
         if (!hasPermissions()) {
@@ -373,6 +408,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    /**
+     * Подключается к адаптеру по адресу и сохраняет его при успехе.
+     *
+     * @param address MAC-адрес Bluetooth-устройства.
+     */
     fun connect(address: String) {
         if (!hasPermissions()) {
             _ui.update { it.copy(message = "Сначала разрешите доступ к Bluetooth") }
@@ -416,6 +456,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    /** Отключает адаптер, останавливает мониторинг и перезапускает фоновый сервис при необходимости. */
     fun disconnect() {
         ConnectionPolicy.delayReconnectAfterManualDisconnect()
         MonitorEngine.stop()
@@ -435,6 +476,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    /** Перезапускает подключение после длительного отсутствия свежих данных. */
     private fun recoverFromDataTimeout() {
         if (MonitorService.isRunning) return
         val context = getApplication<Application>()
@@ -455,6 +497,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    /** Заново инициализирует ELM327, временно останавливая мониторинг. */
     fun initialize() {
         viewModelScope.launch {
             val wasRunning = MonitorEngine.isRunning
@@ -480,6 +523,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    /** Запрашивает у адаптера список поддерживаемых PID Mode 01. */
     fun readSupportedPids() {
         if (_ui.value.connection !is ConnectionState.Connected) {
             _ui.update { it.copy(message = "Нет подключения") }
@@ -501,6 +545,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    /** Выполняет разовый опрос ключевых параметров, если не идёт живой мониторинг. */
     fun refreshKeyReadings() {
         if (_ui.value.connection !is ConnectionState.Connected) return
         if (_ui.value.isLive) return
@@ -512,6 +557,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    /**
+     * Включает или выключает живой режим мониторинга.
+     *
+     * @param enabled требуется ли запустить мониторинг.
+     */
     fun setLive(enabled: Boolean) {
         if (enabled) {
             if (_ui.value.connection !is ConnectionState.Connected) {
@@ -527,12 +577,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    /** Возобновляет мониторинг, если адаптер подключён. */
     fun ensureMonitoring() {
         if (_ui.value.connection is ConnectionState.Connected) {
             MonitorEngine.start()
         }
     }
 
+    /** Отправляет введённый запрос Mode 22/21 и отображает расшифрованный ответ. */
     fun probeMode22() {
         if (_ui.value.connection !is ConnectionState.Connected) {
             _ui.update { it.copy(message = "Нет подключения") }
@@ -561,6 +613,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    /** Отправляет введённую в терминал команду адаптеру. */
     fun sendTerminal() {
         val command = _ui.value.terminalInput.trim()
         if (command.isEmpty()) return
@@ -580,79 +633,171 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    /**
+     * Обновляет текст в поле терминала.
+     *
+     * @param value новый текст команды.
+     */
     fun setTerminalInput(value: String) {
         _ui.update { it.copy(terminalInput = value) }
     }
 
+    /**
+     * Обновляет текст в поле запроса Mode 22.
+     *
+     * @param value новый текст запроса.
+     */
     fun setMode22Input(value: String) {
         _ui.update { it.copy(mode22Input = value) }
     }
 
+    /**
+     * Меняет сторону экрана для плавающего индикатора.
+     *
+     * @param side выбранная сторона.
+     */
     fun setOverlaySide(side: OverlaySide) {
         SettingsRepository.update { it.copy(side = side) }
     }
 
+    /**
+     * Меняет вертикальную привязку плавающего индикатора.
+     *
+     * @param anchor выбранная привязка.
+     */
     fun setOverlayAnchor(anchor: OverlayAnchor) {
         SettingsRepository.update { it.copy(anchor = anchor) }
     }
 
+    /**
+     * Задаёт отступ индикатора от края экрана.
+     *
+     * @param offsetPx отступ в пикселях.
+     */
     fun setOverlayOffset(offsetPx: Int) {
         SettingsRepository.update { it.copy(offsetPx = offsetPx) }
     }
 
+    /**
+     * Включает или выключает показ плавающего индикатора.
+     *
+     * @param enabled новое состояние.
+     */
     fun setOverlayEnabled(enabled: Boolean) {
         SettingsRepository.update { it.copy(enabled = enabled) }
     }
 
+    /**
+     * Задаёт индекс байта положения селектора АКПП в ответе TCM.
+     *
+     * @param index индекс байта.
+     */
     fun setGearByteIndex(index: Int) {
         SettingsRepository.update { it.copy(gearByteIndex = index) }
     }
 
+    /**
+     * Включает или выключает режим без экономии аккумулятора.
+     *
+     * @param enabled новое состояние.
+     */
     fun setNoBatterySaving(enabled: Boolean) {
         SettingsRepository.update { it.copy(noBatterySaving = enabled) }
     }
 
+    /**
+     * Включает или выключает учёт состояния питания при опросе.
+     *
+     * @param enabled новое состояние.
+     */
+    fun setPowerAwareEconomy(enabled: Boolean) {
+        SettingsRepository.update { it.copy(powerAwareEconomy = enabled) }
+    }
+
+    fun setMultiPid(enabled: Boolean) {
+        SettingsRepository.update { it.copy(multiPid = enabled) }
+    }
+
+    /**
+     * Задаёт порог температуры холодного пуска.
+     *
+     * @param value порог в градусах Цельсия.
+     */
     fun setColdStartThreshold(value: Int) {
         SettingsRepository.update { it.copy(coldStartThresholdC = value) }
     }
 
+    /**
+     * Включает или выключает автоматический показ индикатора при начале прожига.
+     *
+     * @param enabled новое состояние.
+     */
     fun setAutoShowOnRegen(enabled: Boolean) {
         SettingsRepository.update { it.copy(autoShowOnRegen = enabled) }
     }
 
+    /**
+     * Включает или выключает уведомление о начале прожига.
+     *
+     * @param enabled новое состояние.
+     */
     fun setRegenStartNotification(enabled: Boolean) {
         SettingsRepository.update { it.copy(regenStartNotification = enabled) }
     }
 
+    /**
+     * Включает или выключает показ прогноза прожига.
+     *
+     * @param enabled новое состояние.
+     */
     fun setRegenForecast(enabled: Boolean) {
         SettingsRepository.update { it.copy(regenForecast = enabled) }
     }
 
+    /**
+     * Включает или выключает автозапуск мониторинга после загрузки.
+     *
+     * @param enabled новое состояние.
+     */
     fun setAutoStartBackground(enabled: Boolean) {
         SettingsRepository.update { it.copy(autoStartBackground = enabled) }
     }
 
+    /**
+     * Сохраняет MAC-адрес выбранного адаптера.
+     *
+     * @param address адрес устройства.
+     */
     fun saveDeviceAddress(address: String) {
         SettingsRepository.deviceAddress = address
         _ui.update { it.copy(savedDeviceAddress = address) }
     }
 
+    /** Очищает журнал обмена с адаптером. */
     fun clearLog() {
         ObdController.clearLog()
     }
 
+    /**
+     * Экспортирует журнал обмена в CSV-файл.
+     *
+     * @return созданный файл или null при ошибке.
+     */
     fun exportLogCsv(): File? = ObdController.exportLogCsv(getApplication())
 
+    /** Сбрасывает текущее сообщение для snackbar. */
     fun clearMessage() {
         _ui.update { it.copy(message = null) }
     }
 
+    /** Останавливает сервис и мониторинг и асинхронно отключает адаптер. */
     fun shutdown() {
         MonitorService.stop(getApplication())
         MonitorEngine.stop()
         ObdController.disconnectAsync()
     }
 
+    /** Проверяет, выданы ли все необходимые разрешения Bluetooth. */
     private fun hasPermissions(): Boolean =
         requiredPermissions().all { permission ->
             ContextCompat.checkSelfPermission(
@@ -661,15 +806,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             ) == PackageManager.PERMISSION_GRANTED
         }
 
+    /** Возвращает системный Bluetooth-адаптер. */
     private fun bluetoothAdapter(): BluetoothAdapter? =
         getApplication<Application>()
             .getSystemService(BluetoothManager::class.java)
             ?.adapter
 
+    /** Регистрирует приёмник результатов Bluetooth-поиска, если он ещё не создан. */
     private fun registerDiscoveryReceiver() {
         if (discoveryReceiver != null) return
 
         val receiver = object : BroadcastReceiver() {
+            /**
+             * Обрабатывает события поиска: найденное устройство добавляет в список,
+             * завершение поиска снимает флаг поиска.
+             */
             override fun onReceive(context: Context, intent: Intent) {
                 when (intent.action) {
                     BluetoothDevice.ACTION_FOUND -> {
@@ -707,6 +858,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         )
     }
 
+    /**
+     * Добавляет найденное устройство в список, если его ещё нет.
+     *
+     * @param device найденное Bluetooth-устройство.
+     */
     @SuppressLint("MissingPermission")
     private fun addDiscovered(device: BluetoothDevice) {
         val name = runCatching { device.name }.getOrNull().orEmpty().ifBlank { "Без имени" }
@@ -720,6 +876,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    /**
+     * Формирует читаемый текст результата запроса Mode 22/21.
+     *
+     * @param result результат запроса.
+     * @return многострочное описание значений, ЭБУ и сырого ответа.
+     */
     private fun formatMode22(result: Mode22Result): String = buildString {
         append("Команда: ${result.command}")
         if (result.title.isNotBlank()) append(" — ${result.title}")
@@ -756,11 +918,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    /**
+     * Форматирует число Mode 22 с нужным количеством знаков.
+     *
+     * @param value значение для форматирования.
+     * @return строка с округлённым числом.
+     */
     private fun formatMode22Number(value: Double): String {
         val format = if (kotlin.math.abs(value) >= 100.0) "%.0f" else "%.2f"
         return format.format(Locale.getDefault(), value)
     }
 
+    /** Освобождает ресурсы при уничтожении модели: снимает приёмник и останавливает мониторинг. */
     @SuppressLint("MissingPermission")
     override fun onCleared() {
         discoveryReceiver?.let { receiver ->

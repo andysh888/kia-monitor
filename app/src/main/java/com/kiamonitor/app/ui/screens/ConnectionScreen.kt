@@ -1,3 +1,8 @@
+/*
+ * Экран подключения к адаптеру ELM327.
+ * Показывает статус соединения и данные адаптера, предлагает выдать разрешения Bluetooth,
+ * включить Bluetooth либо выбрать и подключить сопряжённое устройство.
+ */
 package com.kiamonitor.app.ui.screens
 
 import androidx.compose.foundation.background
@@ -37,6 +42,18 @@ import com.kiamonitor.app.ui.theme.Danger
 import com.kiamonitor.app.ui.theme.Success
 import com.kiamonitor.app.ui.theme.Warning
 
+/**
+ * Основной экран подключения: статус, разрешения, Bluetooth и список устройств.
+ *
+ * @param ui состояние экрана.
+ * @param onRefresh обновить список устройств.
+ * @param onRequestPermissions запросить разрешения Bluetooth.
+ * @param onEnableBluetooth включить Bluetooth.
+ * @param onStartDiscovery запустить поиск устройств.
+ * @param onConnect подключиться к устройству по адресу.
+ * @param onDisconnect отключиться от адаптера.
+ * @param onInitialize повторно инициализировать адаптер.
+ */
 @Composable
 fun ConnectionScreen(
     ui: UiState,
@@ -78,6 +95,13 @@ fun ConnectionScreen(
     }
 }
 
+/**
+ * Карточка статуса подключения с данными адаптера и кнопками управления.
+ *
+ * @param ui состояние экрана.
+ * @param onDisconnect отключиться от адаптера.
+ * @param onInitialize повторно инициализировать адаптер.
+ */
 @Composable
 private fun ConnectionStatusCard(
     ui: UiState,
@@ -177,6 +201,11 @@ private fun ConnectionStatusCard(
     }
 }
 
+/**
+ * Блок с информацией об адаптере: прошивка, протокол и напряжение.
+ *
+ * @param info данные адаптера.
+ */
 @Composable
 private fun AdapterInfoBlock(info: AdapterInfo) {
     InfoRow("Прошивка", info.firmware.ifBlank { "—" })
@@ -187,6 +216,12 @@ private fun AdapterInfoBlock(info: AdapterInfo) {
     )
 }
 
+/**
+ * Строка «подпись — значение» с выравниванием по краям.
+ *
+ * @param label подпись слева.
+ * @param value значение справа.
+ */
 @Composable
 private fun InfoRow(label: String, value: String) {
     Row(
@@ -205,6 +240,11 @@ private fun InfoRow(label: String, value: String) {
     }
 }
 
+/**
+ * Карточка с запросом разрешений Bluetooth.
+ *
+ * @param onRequestPermissions запросить разрешения.
+ */
 @Composable
 private fun PermissionCard(onRequestPermissions: () -> Unit) {
     Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
@@ -225,6 +265,11 @@ private fun PermissionCard(onRequestPermissions: () -> Unit) {
     }
 }
 
+/**
+ * Карточка с предложением включить Bluetooth.
+ *
+ * @param onEnableBluetooth запросить включение Bluetooth.
+ */
 @Composable
 private fun BluetoothOffCard(onEnableBluetooth: () -> Unit) {
     Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
@@ -245,6 +290,14 @@ private fun BluetoothOffCard(onEnableBluetooth: () -> Unit) {
     }
 }
 
+/**
+ * Карточка списка сопряжённых устройств с обновлением и поиском.
+ *
+ * @param ui состояние экрана.
+ * @param onRefresh обновить список.
+ * @param onStartDiscovery запустить поиск.
+ * @param onConnect подключиться к устройству по адресу.
+ */
 @Composable
 private fun DevicesCard(
     ui: UiState,
@@ -302,6 +355,13 @@ private fun DevicesCard(
     }
 }
 
+/**
+ * Строка устройства с именем, адресом и кнопкой подключения.
+ *
+ * @param device данные устройства.
+ * @param enabled доступна ли кнопка подключения.
+ * @param onConnect подключиться к устройству по адресу.
+ */
 @Composable
 private fun DeviceRow(
     device: BtDevice,

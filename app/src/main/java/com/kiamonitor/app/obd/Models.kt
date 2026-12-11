@@ -1,3 +1,7 @@
+/*
+ * Общие модели OBD-слоя: состояние подключения, информация об адаптере,
+ * записи лога, чтения PID и результаты кадров/значений Mode 22.
+ */
 package com.kiamonitor.app.obd
 
 sealed interface ConnectionState {
@@ -48,4 +52,18 @@ data class Mode22Result(
     val values: List<Mode22Value> = emptyList(),
     val title: String = "",
     val note: String = "",
+)
+
+/** Логический запрос одного PID для одиночного или multi-PID обмена. */
+data class ObdRequest(
+    val service: Int,
+    val pid: Int,
+    val ecu: ObdEcu,
+    val mode22Definition: Mode22PidDefinition? = null,
+)
+
+/** Ответ на логический запрос; data == null означает отсутствие данных. */
+data class ObdResponse(
+    val request: ObdRequest,
+    val data: ByteArray?,
 )

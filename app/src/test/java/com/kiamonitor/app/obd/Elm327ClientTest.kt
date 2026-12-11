@@ -52,7 +52,10 @@ class Elm327ClientTest {
         assertEquals("6", info.protocolNumber)
         assertEquals(12.6, info.voltage!!, 0.001)
         assertTrue(transport.commands.contains("ATE0"))
-        assertTrue(transport.commands.contains("ATSP0"))
+        assertTrue(transport.commands.contains("ATS0"))
+        assertTrue(transport.commands.contains("ATSP6"))
+        assertTrue(transport.commands.contains("ATAL"))
+        assertTrue(transport.commands.contains("ATCAF1"))
         assertTrue(transport.commands.contains("ATH1"))
         assertTrue(transport.commands.contains("ATSH 7E0"))
     }
@@ -135,6 +138,49 @@ class Elm327ClientTest {
         assertTrue(result.supported)
         assertEquals(66.0, result.values.first { it.key == "atf_temp" }.value!!, 0.001)
         assertTrue(transport.commands.contains("ATSH 7E1"))
+    }
+
+    @Test
+    fun parsesMultiPidMode01Response() = runBlocking {
+        val transport = FakeTransport(
+            mapOf(
+                "ATH1" to "OK",
+                "01050D" to "7E8 05 41 05 7B 0D 32",
+            ),
+        )
+        val client = Elm327Client(transport)
+        val coolant = ObdRequest(0x01, 0x05, ObdEcu.ECM)
+        val speed = ObdRequest(0x01, 0x0D, ObdEcu.ECM)
+
+        val responses = client.queryMulti(listOf(coolant, speed))
+
+        assertArrayEquals(byteArrayOf(0x7B), responses[0].data)
+        assertArrayEquals(byteArrayOf(0x32), responses[1].data)
+        assertTrue(transport.commands.contains("01050D"))
+        assertTrue(!transport.commands.contains("0105"))
+        assertTrue(!transport.commands.contains("010D"))
+    }
+
+    @Test
+    fun fallsBackToSinglePidWhenMultiFails() = runBlocking {
+        val transport = FakeTransport(
+            mapOf(
+                "ATH1" to "OK",
+                "01050D" to "NO DATA",
+                "0105" to "7E8 03 41 05 7B",
+                "010D" to "7E8 03 41 0D 32",
+            ),
+        )
+        val client = Elm327Client(transport)
+        val coolant = ObdRequest(0x01, 0x05, ObdEcu.ECM)
+        val speed = ObdRequest(0x01, 0x0D, ObdEcu.ECM)
+
+        val responses = client.queryMulti(listOf(coolant, speed))
+
+        assertArrayEquals(byteArrayOf(0x7B), responses[0].data)
+        assertArrayEquals(byteArrayOf(0x32), responses[1].data)
+        assertTrue(transport.commands.contains("0105"))
+        assertTrue(transport.commands.contains("010D"))
     }
 
     @Test

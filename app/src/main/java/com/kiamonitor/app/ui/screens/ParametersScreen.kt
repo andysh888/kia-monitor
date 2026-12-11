@@ -1,3 +1,9 @@
+/*
+ * Экран диагностических параметров.
+ * Показывает ключевые метрики Mode 01 и Mode 22, блок DPF/прожига с прогнозом, дополнительные
+ * параметры Mode 22, стандартные PID, список поддерживаемых PID и форму запроса Mode 22/21,
+ * а также переключение LIVE-режима и обновление данных.
+ */
 package com.kiamonitor.app.ui.screens
 
 import androidx.compose.foundation.background
@@ -48,6 +54,16 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
+/**
+ * Экран параметров: карточки метрик, PID и запросов Mode 22.
+ *
+ * @param ui состояние экрана.
+ * @param onRefresh обновить показания.
+ * @param onToggleLive включить или выключить живой опрос.
+ * @param onReadSupportedPids запросить поддерживаемые PID.
+ * @param onProbeMode22 отправить запрос Mode 22/21.
+ * @param onMode22Input обновить текст запроса Mode 22.
+ */
 @Composable
 fun ParametersScreen(
     ui: UiState,
@@ -110,6 +126,7 @@ fun ParametersScreen(
     }
 }
 
+/** Заглушка, показываемая при отсутствии подключения к адаптеру. */
 @Composable
 private fun NotConnectedState() {
     Box(
@@ -139,6 +156,11 @@ private data class MetricUi(
     val highlight: Boolean = false,
 )
 
+/**
+ * Блок ключевых параметров из Mode 01 и Mode 22 в виде сетки карточек.
+ *
+ * @param ui состояние экрана.
+ */
 @Composable
 private fun KeyMetrics(ui: UiState) {
     val metrics = listOf(
@@ -169,6 +191,12 @@ private fun KeyMetrics(ui: UiState) {
     }
 }
 
+/**
+ * Карточка одной метрики с подписью, значением и единицей измерения.
+ *
+ * @param metric данные метрики.
+ * @param modifier модификатор карточки.
+ */
 @Composable
 private fun MetricCard(metric: MetricUi, modifier: Modifier = Modifier) {
     Card(
@@ -201,6 +229,11 @@ private fun MetricCard(metric: MetricUi, modifier: Modifier = Modifier) {
     }
 }
 
+/**
+ * Карточка DPF и прожига: состояние, масса сажи, EGT и прогноз завершения.
+ *
+ * @param ui состояние экрана.
+ */
 @Composable
 private fun DpfMode22Card(ui: UiState) {
     val values = ui.mode22
@@ -311,6 +344,11 @@ private fun DpfMode22Card(ui: UiState) {
     }
 }
 
+/**
+ * Карточка дополнительных параметров Mode 22 (ATF, вентиляторы, АКБ и байт состояния ED03).
+ *
+ * @param ui состояние экрана.
+ */
 @Composable
 private fun AdditionalMode22Card(ui: UiState) {
     val values = ui.mode22
@@ -372,6 +410,14 @@ private fun AdditionalMode22Card(ui: UiState) {
     }
 }
 
+/**
+ * Строка значения Mode 22 с подписью и единицей измерения.
+ *
+ * @param label подпись параметра.
+ * @param value значение или null при отсутствии данных.
+ * @param decimals количество знаков при форматировании числа.
+ * @param unit единица измерения.
+ */
 @Composable
 private fun Mode22Row(
     label: String,
@@ -408,6 +454,11 @@ private fun Mode22Row(
     }
 }
 
+/**
+ * Карточка стандартных PID Mode 01 для сравнения с Mode 22.
+ *
+ * @param readings текущие показания PID.
+ */
 @Composable
 private fun StandardPidsCard(readings: Map<Int, PidReading>) {
     val pids = listOf(0x7C, 0x7A, 0x78, 0x79, 0x7B)
@@ -431,6 +482,12 @@ private fun StandardPidsCard(readings: Map<Int, PidReading>) {
     }
 }
 
+/**
+ * Строка стандартного PID с именем, кодом, значением и сырым ответом.
+ *
+ * @param pid код PID.
+ * @param reading показание PID или null.
+ */
 @Composable
 private fun StandardPidRow(pid: Int, reading: PidReading?) {
     Row(
@@ -470,6 +527,12 @@ private fun StandardPidRow(pid: Int, reading: PidReading?) {
     }
 }
 
+/**
+ * Карточка списка поддерживаемых PID с кнопкой считывания.
+ *
+ * @param ui состояние экрана.
+ * @param onReadSupportedPids запросить список поддерживаемых PID.
+ */
 @Composable
 private fun SupportedPidsCard(ui: UiState, onReadSupportedPids: () -> Unit) {
     Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
@@ -509,6 +572,13 @@ private fun SupportedPidsCard(ui: UiState, onReadSupportedPids: () -> Unit) {
     }
 }
 
+/**
+ * Карточка ручного запроса Mode 22/21 с подсказками и результатом.
+ *
+ * @param ui состояние экрана.
+ * @param onMode22Input обновить текст запроса.
+ * @param onProbeMode22 отправить запрос.
+ */
 @Composable
 private fun Mode22Card(
     ui: UiState,
@@ -575,6 +645,13 @@ private fun Mode22Card(
     }
 }
 
+/**
+ * Формирует метрику из стандартного показания PID.
+ *
+ * @param pid код PID.
+ * @param readings текущие показания PID.
+ * @return данные метрики для карточки.
+ */
 private fun standardMetric(pid: Int, readings: Map<Int, PidReading>): MetricUi {
     val reading = readings[pid]
     val value = reading?.value
@@ -589,6 +666,15 @@ private fun standardMetric(pid: Int, readings: Map<Int, PidReading>): MetricUi {
     )
 }
 
+/**
+ * Формирует выделенную метрику из значения Mode 22.
+ *
+ * @param key ключ параметра.
+ * @param fallbackName имя по умолчанию, если значение не пришло.
+ * @param values карта значений Mode 22.
+ * @param decimals количество знаков при форматировании числа.
+ * @return данные метрики для карточки.
+ */
 private fun mode22Metric(
     key: String,
     fallbackName: String,
@@ -604,11 +690,24 @@ private fun mode22Metric(
     )
 }
 
+/**
+ * Форматирует значение PID с одним знаком после запятой (или без знаков при |value| >= 100).
+ *
+ * @param value значение.
+ * @return отформатированная строка.
+ */
 private fun formatValue(value: Double): String {
     val format = if (kotlin.math.abs(value) >= 100.0) "%.0f" else "%.1f"
     return format.format(Locale.getDefault(), value)
 }
 
+/**
+ * Форматирует число с заданным числом знаков после запятой.
+ *
+ * @param value значение.
+ * @param decimals количество знаков (0–3).
+ * @return отформатированная строка.
+ */
 private fun formatDecimals(value: Double, decimals: Int): String {
     val format = when (decimals) {
         0 -> "%.0f"
@@ -619,5 +718,11 @@ private fun formatDecimals(value: Double, decimals: Int): String {
     return format.format(Locale.getDefault(), value)
 }
 
+/**
+ * Форматирует метку времени как часы:минуты:секунды.
+ *
+ * @param timestamp время в миллисекундах.
+ * @return строка времени.
+ */
 private fun formatTime(timestamp: Long): String =
     SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date(timestamp))

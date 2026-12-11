@@ -1,3 +1,9 @@
+/*
+ * Корневой Composable приложения.
+ * Собирает каркас экрана с вкладками, нижней панелью действий, snackbar-сообщениями и
+ * обработкой разрешений (Bluetooth, overlay, уведомления, батарея, статистика использования),
+ * управляет жизненным циклом мониторинга, навигацией по страницам и запуском сервиса.
+ */
 package com.kiamonitor.app.ui
 
 import android.Manifest
@@ -50,6 +56,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.kiamonitor.app.obd.ConnectionState
+import com.kiamonitor.app.obd.MonitorActivity
 import com.kiamonitor.app.overlay.FloatingIndicatorPreview
 import com.kiamonitor.app.overlay.RegenIndicatorView
 import com.kiamonitor.app.service.MonitorService
@@ -59,6 +66,11 @@ import com.kiamonitor.app.ui.screens.SettingsScreen
 import com.kiamonitor.app.ui.screens.SootHistoryScreen
 import kotlinx.coroutines.launch
 
+/**
+ * Главный экран приложения с вкладками, нижней панелью и предпросмотром индикатора.
+ *
+ * @param viewModel модель представления с состоянием и действиями.
+ */
 @Composable
 fun KiaMonitorApp(viewModel: MainViewModel) {
     val ui by viewModel.ui.collectAsStateWithLifecycle()
@@ -112,6 +124,7 @@ fun KiaMonitorApp(viewModel: MainViewModel) {
     }
 
     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
+        MonitorActivity.appForeground = true
         viewModel.refreshDevices()
         viewModel.refreshPermissions()
         viewModel.refreshSavedDevice()
@@ -120,6 +133,14 @@ fun KiaMonitorApp(viewModel: MainViewModel) {
         if (ui.tab == 1 || ui.tab == 2) {
             viewModel.loadHistory()
         }
+    }
+
+    LifecycleEventEffect(Lifecycle.Event.ON_PAUSE) {
+        MonitorActivity.appForeground = false
+    }
+
+    LifecycleEventEffect(Lifecycle.Event.ON_STOP) {
+        MonitorActivity.appForeground = false
     }
 
     LaunchedEffect(ui.message) {
@@ -370,6 +391,8 @@ fun KiaMonitorApp(viewModel: MainViewModel) {
                     onRegenForecastChange = viewModel::setRegenForecast,
                     onGearByteChange = viewModel::setGearByteIndex,
                     onNoBatterySavingChange = viewModel::setNoBatterySaving,
+                    onPowerAwareEconomyChange = viewModel::setPowerAwareEconomy,
+                    onMultiPidChange = viewModel::setMultiPid,
                     onColdStartThresholdChange = viewModel::setColdStartThreshold,
                     onAutoStartBackgroundChange = viewModel::setAutoStartBackground,
                     onRequestBluetoothPermissions = {

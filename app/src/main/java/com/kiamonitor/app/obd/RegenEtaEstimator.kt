@@ -1,3 +1,7 @@
+/*
+ * Оценка времени до завершения регенерации DPF по скорости падения массы
+ * сажи: хранит скользящее окно отсчётов, считает минуты до нуля и сброс.
+ */
 package com.kiamonitor.app.obd
 
 import kotlin.math.roundToInt
@@ -9,12 +13,14 @@ object RegenEtaEstimator {
 
     private val samples = ArrayDeque<Pair<Long, Double>>()
 
+    /** Добавляет отсчёт массы сажи с меткой времени и очищает устаревшие записи. */
     @Synchronized
     fun add(sootMass: Double, now: Long = System.currentTimeMillis()) {
         samples.addLast(now to sootMass)
         prune(now)
     }
 
+    /** Оценивает оставшиеся минуты регенерации по линейному тренду массы сажи или null, если прогноза нет. */
     @Synchronized
     fun etaMinutes(now: Long = System.currentTimeMillis()): Int? {
         prune(now)
@@ -34,11 +40,13 @@ object RegenEtaEstimator {
         return eta.roundToInt().coerceIn(1, 180)
     }
 
+    /** Очищает накопленные отсчёты. */
     @Synchronized
     fun reset() {
         samples.clear()
     }
 
+    /** Удаляет отсчёты старше окна наблюдения. */
     private fun prune(now: Long) {
         while (samples.isNotEmpty() && now - samples.first().first > WINDOW_MS) {
             samples.removeFirst()

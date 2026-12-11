@@ -1,3 +1,9 @@
+/*
+ * Контроллер плавающего индикатора регенерации в фоновом режиме.
+ * Подписывается на снимок мониторинга, настройки и состояние подключения, создаёт и
+ * позиционирует overlay-окно с RegenIndicatorView, обновляет его данные по таймеру и
+ * поддерживает режим предпросмотра и обработку устаревания данных.
+ */
 package com.kiamonitor.app.overlay
 
 import android.annotation.SuppressLint
@@ -32,7 +38,7 @@ class OverlayController(
     private companion object {
         const val MinWidthDp = 12
         const val MinHeightDp = 150
-        const val WideWidthDp = 132
+        const val WideWidthDp = 104
         const val WideHeightDp = 150
     }
 
@@ -50,6 +56,7 @@ class OverlayController(
     private var previewActive = false
     private var previewForecast = false
 
+    /** Запускает подписку на данные и периодическое обновление окна индикатора. */
     fun show() {
         if (collectJob?.isActive == true) return
 
@@ -103,6 +110,12 @@ class OverlayController(
         }
     }
 
+    /**
+     * Включает или выключает режим предпросмотра и перерисовывает окно.
+     *
+     * @param active активен ли предпросмотр.
+     * @param forecast показывать ли прогноз прожига в широком режиме.
+     */
     fun setPreview(active: Boolean, forecast: Boolean) {
         if (previewActive == active && previewForecast == forecast) return
         previewActive = active
@@ -113,6 +126,7 @@ class OverlayController(
         view.update(indicatorData(lastSnapshot, lastConnected, settings))
     }
 
+    /** Останавливает обновления, сбрасывает предпросмотр и удаляет окно индикатора. */
     fun hide() {
         collectJob?.cancel()
         collectJob = null
@@ -123,6 +137,12 @@ class OverlayController(
         removeView()
     }
 
+    /**
+     * Добавляет overlay-окно индикатора, если разрешено рисовать поверх других приложений.
+     *
+     * @param settings настройки положения и вида.
+     * @param wide признак широкого режима.
+     */
     @SuppressLint("MissingPermission")
     private fun attach(settings: OverlaySettings, wide: Boolean) {
         if (root != null) return
@@ -139,6 +159,13 @@ class OverlayController(
             }
     }
 
+    /**
+     * Формирует параметры overlay-окна индикатора.
+     *
+     * @param settings настройки положения.
+     * @param wide признак широкого режима.
+     * @return параметры окна overlay.
+     */
     private fun buildParams(
         settings: OverlaySettings,
         wide: Boolean,
@@ -164,6 +191,12 @@ class OverlayController(
         }
     }
 
+    /**
+     * Пересчитывает размер, гравитацию и отступ окна и обновляет его при изменениях.
+     *
+     * @param snapshot снимок мониторинга для определения широкого режима.
+     * @param settings настройки положения индикатора.
+     */
     private fun applyLayout(snapshot: MonitorSnapshot, settings: OverlaySettings) {
         val view = root ?: return
         val layoutParams = params ?: return
@@ -190,6 +223,7 @@ class OverlayController(
         lastWide = wide
     }
 
+    /** Удаляет окно индикатора и очищает связанное состояние. */
     private fun removeView() {
         val view = root ?: return
         runCatching { windowManager.removeView(view) }
@@ -198,12 +232,14 @@ class OverlayController(
         lastSettings = null
     }
 
+    /** Вычисляет гравитацию окна по выбранным краю и вертикальной привязке. */
     private fun gravityFor(settings: OverlaySettings): Int {
         val vertical = if (settings.anchor == OverlayAnchor.BOTTOM) Gravity.BOTTOM else Gravity.TOP
         val horizontal = if (settings.side == OverlaySide.RIGHT) Gravity.END else Gravity.START
         return vertical or horizontal
     }
 
+    /** Определяет, нужен ли широкий режим индикатора с прогнозом прожига. */
     private fun computeWide(snapshot: MonitorSnapshot, settings: OverlaySettings): Boolean =
         if (previewActive) {
             previewForecast
@@ -211,6 +247,14 @@ class OverlayController(
             snapshot.regenActive && settings.regenForecast
         }
 
+    /**
+     * Преобразует снимок мониторинга в данные для отрисовки индикатора.
+     *
+     * @param snapshot снимок мониторинга.
+     * @param connected подключён ли адаптер и свежи ли данные.
+     * @param settings текущие настройки индикатора.
+     * @return данные для RegenIndicatorView.
+     */
     private fun indicatorData(
         snapshot: MonitorSnapshot,
         connected: Boolean,
@@ -233,8 +277,10 @@ class OverlayController(
             regenRemainingSeconds = snapshot.regenRemainingSeconds,
         )
 
+    /** Переводит значение в dp в пиксели экрана. */
     private fun dp(value: Int): Int = (value * density).roundToInt()
 
+    /** Проверяет, что снимок обновлялся в пределах допустимого таймаута. */
     private fun dataFresh(snapshot: MonitorSnapshot): Boolean {
         val updatedAt = snapshot.updatedAt ?: return false
         return System.currentTimeMillis() - updatedAt < MonitorRepository.DATA_TIMEOUT_MS

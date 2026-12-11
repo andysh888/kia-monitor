@@ -56,6 +56,36 @@ class Elm327ParserTest {
     }
 
     @Test
+    fun splitsSeveralMessagesWithSameHeader() {
+        val raw = """
+            7E8 03 41 05 7B
+            7E8 03 41 0D 32
+        """.trimIndent()
+
+        val frames = Elm327Parser.parseMessagePayloads(raw)
+
+        assertEquals(2, frames.size)
+        assertArrayEquals(byteArrayOf(0x41, 0x05, 0x7B), frames[0].payload)
+        assertArrayEquals(byteArrayOf(0x41, 0x0D, 0x32), frames[1].payload)
+    }
+
+    @Test
+    fun keepsMultiFrameAndNextSingleSeparate() {
+        val raw = """
+            7E8 10 0B 41 78 0F 00 64 00
+            7E8 21 64 00 64 00 00 00 00
+            7E8 03 41 05 7B
+        """.trimIndent()
+
+        val frames = Elm327Parser.parseMessagePayloads(raw)
+
+        assertEquals(2, frames.size)
+        assertEquals(11, frames[0].payload.size)
+        assertEquals(0x78, u8(frames[0].payload[1]))
+        assertArrayEquals(byteArrayOf(0x41, 0x05, 0x7B), frames[1].payload)
+    }
+
+    @Test
     fun parsesMode22WithHeaders() {
         val frames = Elm327Parser.parseMode22Frames(
             raw = "7E8 05 62 21 80 00 00",

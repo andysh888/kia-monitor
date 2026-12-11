@@ -1,3 +1,8 @@
+/*
+ * Foreground-сервис фонового мониторинга DPF.
+ * Управляет подключением к OBD-адаптеру, переподключением, оповещениями о прожиге
+ * на стоянке, плавающим оверлеем и конфликтами с исключёнными приложениями.
+ */
 package com.kiamonitor.app.service
 
 import android.annotation.SuppressLint
@@ -31,6 +36,8 @@ import com.kiamonitor.app.obd.ObdController
 import com.kiamonitor.app.overlay.OverlayController
 import com.kiamonitor.app.overlay.OverlayPreviewState
 import com.kiamonitor.app.settings.OverlaySettings
+import com.kiamonitor.app.settings.PowerPolicy
+import com.kiamonitor.app.settings.PowerState
 import com.kiamonitor.app.settings.SettingsRepository
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -60,6 +67,7 @@ class MonitorService : Service() {
         var isRunning: Boolean = false
             private set
 
+        /** Запускает сервис как foreground с параметром видимости оверлея. */
         fun start(context: Context, showOverlay: Boolean = true) {
             ContextCompat.startForegroundService(
                 context,
@@ -69,6 +77,7 @@ class MonitorService : Service() {
             )
         }
 
+        /** Останавливает сервис. */
         fun stop(context: Context) {
             context.stopService(Intent(context, MonitorService::class.java))
         }
@@ -88,6 +97,7 @@ class MonitorService : Service() {
     @Volatile
     private var excludedAppActive = false
 
+    /** Инициализирует зависимости, каналы уведомлений и помечает сервис запущенным. */
     override fun onCreate() {
         super.onCreate()
         SettingsRepository.init(this)
@@ -99,6 +109,7 @@ class MonitorService : Service() {
         isRunning = true
     }
 
+    /** Обрабатывает команды START/STOP, переводит сервис в foreground и запускает мониторинг. */
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) {
             runCatching { stopForeground(true) }
@@ -122,8 +133,10 @@ class MonitorService : Service() {
         return START_STICKY
     }
 
+    /** Сервис не поддерживает привязку, поэтому возвращает null. */
     override fun onBind(intent: Intent?): IBinder? = null
 
+    /** Отменяет задачи, останавливает звук, уведомления, оверлей и соединение при уничтожении сервиса. */
     override fun onDestroy() {
         isRunning = false
         connectionJob?.cancel()
@@ -146,6 +159,7 @@ class MonitorService : Service() {
         super.onDestroy()
     }
 
+    /** Запускает движок мониторинга и супервизоры соединения, оповещений, оверлея и конфликтов. */
     private fun startMonitoring() {
         MonitorEngine.start()
         startConnectionSupervisor()
@@ -154,6 +168,7 @@ class MonitorService : Service() {
         startConflictWatcher()
     }
 
+    /** Следит за появлением исключённых приложений на переднем плане и разрывает соединение при конфликте. */
     private fun startConflictWatcher() {
         if (conflictJob?.isActive == true) return
 
@@ -178,11 +193,16 @@ class MonitorService : Service() {
                     }
                 }
 
-                delay(if (settings.noBatterySaving) 1_000L else 20_000L)
+                val noBatterySaving = PowerPolicy.noBatterySaving(
+                    settings,
+                    PowerState.plugged.value,
+                )
+                delay(if (noBatterySaving) 1_000L else 20_000L)
             }
         }
     }
 
+    /** Проверяет, выдан ли приложению доступ к статистике использования. */
     private fun hasUsageAccess(): Boolean {
         val appOps = getSystemService(AppOpsManager::class.java) ?: return false
         return appOps.checkOpNoThrow(
@@ -192,6 +212,7 @@ class MonitorService : Service() {
         ) == AppOpsManager.MODE_ALLOWED
     }
 
+    /** Определяет пакет приложения на переднем плане по событиям UsageStats за последний час. */
     @Suppress("DEPRECATION")
     private fun foregroundPackage(previous: String?): String? {
         val usage = getSystemService(UsageStatsManager::class.java) ?: return previous
@@ -216,6 +237,7 @@ class MonitorService : Service() {
         return latest ?: previous
     }
 
+    /** Показывает или скрывает оверлей с учётом настроек, авто-показа прожига и временного превью. */
     private fun startOverlayVisibilityMonitor() {
         if (overlayVisibilityJob?.isActive == true) return
 
@@ -276,6 +298,7 @@ class MonitorService : Service() {
         }
     }
 
+    /** Оповещает о начале прожига и повторяет звук/уведомление при стоянке на передаче P. */
     private fun startAlertMonitor() {
         if (alertJob?.isActive == true) return
 
@@ -328,6 +351,7 @@ class MonitorService : Service() {
         }
     }
 
+    /** Показывает уведомление о необходимости не глушить двигатель во время прожига с прогрессом. */
     private fun showAlertNotification(snapshot: MonitorSnapshot) {
         val manager = getSystemService(NotificationManager::class.java) ?: return
         val progress = snapshot.regenProgressPercent
@@ -358,6 +382,7 @@ class MonitorService : Service() {
         runCatching { manager.notify(ALERT_NOTIFICATION_ID, builder.build()) }
     }
 
+    /** Форматирует оставшееся время как M:SS или прочерк при отсутствии данных. */
     private fun formatRemaining(seconds: Long?): String {
         if (seconds == null) return "—"
         val minutes = seconds / 60
@@ -365,12 +390,14 @@ class MonitorService : Service() {
         return "%d:%02d".format(minutes, rest)
     }
 
+    /** Убирает уведомление о прожиге. */
     private fun cancelAlertNotification() {
         runCatching {
             getSystemService(NotificationManager::class.java)?.cancel(ALERT_NOTIFICATION_ID)
         }
     }
 
+    /** Поддерживает соединение с адаптером: переподключается по политике и сбрасывает зависшее соединение. */
     @SuppressLint("MissingPermission")
     private fun startConnectionSupervisor() {
         if (connectionJob?.isActive == true) return
@@ -434,6 +461,7 @@ class MonitorService : Service() {
         }
     }
 
+    /** Переводит сервис в foreground с типом connected device на Android Q и выше. */
     private fun startForegroundCompat() {
         val notification = buildNotification()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -447,6 +475,7 @@ class MonitorService : Service() {
         }
     }
 
+    /** Собирает постоянное уведомление о фоновом мониторинге с кнопкой остановки. */
     private fun buildNotification() = NotificationCompat.Builder(this, CHANNEL_ID)
         .setSmallIcon(R.drawable.ic_notification)
         .setContentTitle("KIA Monitor")
@@ -458,6 +487,7 @@ class MonitorService : Service() {
         .addAction(0, "Остановить", stopIntent())
         .build()
 
+    /** Создаёт PendingIntent для открытия главного экрана приложения. */
     private fun openAppIntent(): PendingIntent = PendingIntent.getActivity(
         this,
         0,
@@ -465,6 +495,7 @@ class MonitorService : Service() {
         PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
     )
 
+    /** Создаёт PendingIntent для остановки сервиса по действию STOP. */
     private fun stopIntent(): PendingIntent = PendingIntent.getService(
         this,
         1,
@@ -472,6 +503,7 @@ class MonitorService : Service() {
         PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
     )
 
+    /** Создаёт каналы уведомлений для мониторинга и оповещений о прожиге. */
     private fun createNotificationChannel() {
         val manager = getSystemService(NotificationManager::class.java) ?: return
         val monitor = NotificationChannel(

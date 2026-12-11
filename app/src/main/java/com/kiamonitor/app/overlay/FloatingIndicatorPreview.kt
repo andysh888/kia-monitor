@@ -1,3 +1,9 @@
+/*
+ * Превью плавающего индикатора регенерации для экрана настроек.
+ * Содержит Composable-обёртку, которая создаёт временное overlay-окно с RegenIndicatorView,
+ * следит за жизненным циклом и настройками, показывает демонстрационный прогноз прожига,
+ * а также приватный контроллер, управляющий добавлением, обновлением и удалением окна.
+ */
 package com.kiamonitor.app.overlay
 
 import android.content.Context
@@ -24,10 +30,17 @@ import kotlin.math.roundToInt
 
 private const val PreviewMinWidthDp = 12
 private const val PreviewMinHeightDp = 150
-private const val PreviewWideWidthDp = 132
+private const val PreviewWideWidthDp = 104
 private const val PreviewWideHeightDp = 150
 private const val ForecastPreviewMs = 5_000L
 
+/**
+ * Показывает предпросмотр плавающего индикатора поверх экрана настроек.
+ *
+ * @param visible нужно ли отображать превью в данный момент.
+ * @param settings текущие настройки положения и вида индикатора.
+ * @param data данные индикатора для отрисовки.
+ */
 @Composable
 fun FloatingIndicatorPreview(
     visible: Boolean,
@@ -108,6 +121,13 @@ private class IndicatorPreviewController(
     private var lastSettings: OverlaySettings? = null
     private var lastWide = false
 
+    /**
+     * Создаёт окно превью при необходимости и применяет к нему настройки и данные.
+     *
+     * @param settings настройки положения и вида.
+     * @param wide признак широкого режима с прогнозом прожига.
+     * @param data данные для отрисовки индикатора.
+     */
     fun show(
         settings: OverlaySettings,
         wide: Boolean,
@@ -151,6 +171,7 @@ private class IndicatorPreviewController(
         preview.update(data)
     }
 
+    /** Удаляет окно превью и сбрасывает сохранённое состояние. */
     fun hide() {
         val preview = view ?: return
         runCatching { windowManager.removeView(preview) }
@@ -160,6 +181,13 @@ private class IndicatorPreviewController(
         lastWide = false
     }
 
+    /**
+     * Формирует параметры окна overlay для превью.
+     *
+     * @param settings настройки положения индикатора.
+     * @param wide признак широкого режима.
+     * @return параметры окна с учётом размеров, гравитации и отступа.
+     */
     private fun buildParams(
         settings: OverlaySettings,
         wide: Boolean,
@@ -185,11 +213,13 @@ private class IndicatorPreviewController(
         }
     }
 
+    /** Вычисляет гравитацию окна по выбранным краю и вертикальной привязке. */
     private fun gravityFor(settings: OverlaySettings): Int {
         val vertical = if (settings.anchor == OverlayAnchor.BOTTOM) Gravity.BOTTOM else Gravity.TOP
         val horizontal = if (settings.side == OverlaySide.RIGHT) Gravity.END else Gravity.START
         return vertical or horizontal
     }
 
+    /** Переводит значение в dp в пиксели экрана. */
     private fun dp(value: Int): Int = (value * density).roundToInt()
 }

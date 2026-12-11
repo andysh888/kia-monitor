@@ -1,3 +1,8 @@
+/*
+ * Фасад OBD-слоя: единственная точка подключения к адаптеру, управления
+ * состоянием соединения, чтения PID/Mode 22, обмена сырыми командами,
+ * а также ведения и экспорта журнала обмена.
+ */
 package com.kiamonitor.app.obd
 
 import android.annotation.SuppressLint
@@ -35,6 +40,7 @@ object ObdController {
     private var transport: BluetoothSppTransport? = null
     private var client: Elm327Client? = null
 
+    /** Подключается к Bluetooth-устройству, создаёт клиент ELM327 и выполняет инициализацию. */
     @SuppressLint("MissingPermission")
     suspend fun connect(context: Context, device: BluetoothDevice): Result<Unit> {
         disconnect()
@@ -66,6 +72,7 @@ object ObdController {
         return Result.success(Unit)
     }
 
+    /** Повторно инициализирует ELM327 и обновляет информацию об адаптере. */
     suspend fun initialize(): Result<AdapterInfo> {
         val current = client ?: return Result.failure(IllegalStateException("Нет подключения"))
         addLog(LogEntry.Direction.INFO, "Инициализация ELM327")
@@ -90,6 +97,7 @@ object ObdController {
             }
     }
 
+    /** Закрывает транспорт, сбрасывает состояние соединения и информацию об адаптере. */
     suspend fun disconnect() {
         val wasConnected = transport != null
         runCatching { transport?.disconnect() }
@@ -102,10 +110,12 @@ object ObdController {
         }
     }
 
+    /** Запускает отключение в фоновой корутине без ожидания результата. */
     fun disconnectAsync() {
         scope.launch { disconnect() }
     }
 
+    /** Читает и декодирует стандартный PID Mode 01, возвращая null при отсутствии данных или соединения. */
     suspend fun readPid(pid: Int): PidReading? {
         val current = client ?: return null
         val data = catchingCancellation { current.queryMode01(pid) }.getOrNull() ?: return null
@@ -118,6 +128,7 @@ object ObdController {
         )
     }
 
+    /** Возвращает список поддерживаемых адаптером PID и логирует их количество. */
     suspend fun readSupportedPids(): List<Int> {
         val current = client ?: return emptyList()
         val pids = catchingCancellation { current.readSupportedPids() }
@@ -126,25 +137,38 @@ object ObdController {
         return pids
     }
 
+    /** Читает Mode 21/22 по определению PID; null, если нет соединения или ответа. */
     suspend fun readMode22(definition: Mode22PidDefinition): Mode22Result? {
         val current = client ?: return null
         return catchingCancellation { current.readMode22(definition).getOrNull() }.getOrNull()
     }
 
+    /** Читает логические запросы одиночным или multi-PID обменом. */
+    suspend fun readMulti(requests: List<ObdRequest>): List<ObdResponse> {
+        if (requests.isEmpty()) return emptyList()
+        val current = client ?: return requests.map { ObdResponse(it, null) }
+        return catchingCancellation { current.queryMulti(requests) }
+            .getOrDefault(requests.map { ObdResponse(it, null) })
+    }
+
+    /** Отправляет произвольный hex-запрос Mode 21/22 и возвращает разобранный результат. */
     suspend fun probeRequest(input: String): Result<Mode22Result> {
         val current = client ?: return Result.failure(IllegalStateException("Нет подключения"))
         return current.probeRequest(input)
     }
 
+    /** Отправляет произвольную строковую команду адаптеру и возвращает его ответ. */
     suspend fun sendRaw(command: String): Result<String> {
         val current = client ?: return Result.failure(IllegalStateException("Нет подключения"))
         return current.sendRaw(command)
     }
 
+    /** Очищает журнал обмена. */
     fun clearLog() {
         _log.value = emptyList()
     }
 
+    /** Выгружает журнал в CSV-файл во внешнем каталоге приложения и возвращает файл или null. */
     fun exportLogCsv(context: Context): File? {
         val entries = _log.value
         if (entries.isEmpty()) return null
@@ -169,12 +193,14 @@ object ObdController {
         return file
     }
 
+    /** Добавляет запись в журнал, ограничивая его последними MAX_LOG_ENTRIES строками. */
     private fun addLog(direction: LogEntry.Direction, text: String) {
         if (text.isBlank()) return
         val entry = LogEntry(System.currentTimeMillis(), direction, text)
         _log.update { (it + entry).takeLast(MAX_LOG_ENTRIES) }
     }
 
+    /** Выполняет блок, пробрасывая CancellationException и превращая прочие исключения в Result.failure. */
     private suspend fun <T> catchingCancellation(block: suspend () -> T): Result<T> =
         try {
             Result.success(block())
@@ -184,6 +210,7 @@ object ObdController {
             Result.failure(error)
         }
 
+    /** Переводит состояние в Failed, пишет ошибку в журнал и возвращает failure. */
     private fun fail(message: String): Result<Unit> {
         _state.value = ConnectionState.Failed(message)
         addLog(LogEntry.Direction.ERROR, message)

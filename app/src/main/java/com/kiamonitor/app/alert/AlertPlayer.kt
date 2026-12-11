@@ -1,3 +1,8 @@
+/*
+ * Воспроизведение пользовательских оповещений.
+ * Содержит синглтон AlertPlayer, который проигрывает системный сигнал будильника,
+ * озвучивает сообщения через TextToSpeech (русский язык) и умеет всё останавливать.
+ */
 package com.kiamonitor.app.alert
 
 import android.content.Context
@@ -12,6 +17,7 @@ object AlertPlayer {
     private var player: MediaPlayer? = null
     private var tts: TextToSpeech? = null
 
+    /** Проигрывает звук будильника (или уведомления), предварительно остановив предыдущий. */
     fun play(context: Context) {
         stopPlayer()
 
@@ -35,6 +41,11 @@ object AlertPlayer {
         }
     }
 
+    /**
+     * Озвучивает текст по-русски через TextToSpeech.
+     * @param context контекст для создания движка синтеза речи
+     * @param text произносимый текст
+     */
     fun speak(context: Context, text: String) {
         stopSpeech()
 
@@ -48,17 +59,20 @@ object AlertPlayer {
         tts = engine
     }
 
+    /** Останавливает и звук, и речь. */
     fun stop() {
         stopPlayer()
         stopSpeech()
     }
 
+    /** Останавливает текущую речь и освобождает движок TextToSpeech. */
     fun stopSpeech() {
         runCatching { tts?.stop() }
         runCatching { tts?.shutdown() }
         tts = null
     }
 
+    /** Останавливает и освобождает MediaPlayer, если он был создан. */
     private fun stopPlayer() {
         runCatching { player?.stop() }
         runCatching { player?.release() }
