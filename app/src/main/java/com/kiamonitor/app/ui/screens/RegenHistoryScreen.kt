@@ -57,7 +57,9 @@ import java.util.Locale
 import kotlin.math.max
 
 private val LandscapeBarColor = Color(0xFF7F1D1D)
+private val DarkColumnColor = Color(0xFF3F0E0E)
 private val RegenLabels = listOf(
+    "Одометр, км",
     "Пробег, км",
     "Сажа, г",
     "Ср. ΔP, hPa",
@@ -118,7 +120,9 @@ fun RegenHistoryScreen(ui: UiState, onReload: () -> Unit) {
                     Text("значок ≈ — расчётное значение: прожиг восстановлен по пробегу.")
                     Text("<< и >> сдвигают таблицу на один прожиг.")
                     Text("Текущий цикл - это все события с момента начала предыдущего прожига до момента начала текущего прожига.")
+                    Text("Если прожиг начался менее чем через 15 км после предыдущего, фон столбца темнее, а у пробега стоит пометка «(доп)».")
                     Text("Описание значений:")
+                    Text("Одометр - общий пробег автомобиля на момент начала прожига")
                     Text("Пробег - пробег за текущий цикл")
                     Text("Сажа - накопленная масса сажи в DPF на момент начала прожига")
                     Text("Ср. ΔP - среднее дифференциальное давление DPF за текущий цикл")
@@ -229,6 +233,7 @@ private fun PortraitContent(
                             event = event,
                             maxDistance = maxDistance,
                             engineHours = engineHours(events, index),
+                            hasPrevious = index > 0,
                             fontSize = 15.sp,
                         )
                     }
@@ -337,6 +342,7 @@ private fun LandscapeContent(
                         event = event,
                         maxDistance = maxDistance,
                         engineHours = engineHours(events, index),
+                        hasPrevious = index > 0,
                         fontSize = 12.5f.sp,
                     )
                 }
@@ -487,6 +493,7 @@ private fun RegenHelpButton(
  * @param event событие прожига.
  * @param maxDistance максимальный пробег среди событий для нормировки высоты.
  * @param engineHours наработка двигателя за цикл, если известна.
+ * @param hasPrevious есть ли предыдущее событие в истории.
  * @param fontSize размер шрифта значений.
  */
 @Composable
@@ -494,6 +501,7 @@ private fun RegenEventColumn(
     event: RegenEvent,
     maxDistance: Double,
     engineHours: Double?,
+    hasPrevious: Boolean,
     fontSize: TextUnit,
 ) {
     val barWidth = barWidth(event.sootStartG)
@@ -501,12 +509,26 @@ private fun RegenEventColumn(
     val fraction = ((event.distanceSincePrevKm ?: 0.0) / maxDistance)
         .coerceIn(0.0, 1.0)
         .toFloat()
+    val isAdditional = hasPrevious && event.distanceSincePrevKm?.let { it < 15.0 } == true
+    val distanceText = buildString {
+        if (event.isEstimated) append("≈ ")
+        append(Decimal(event.distanceSincePrevKm, 1))
+        if (isAdditional) append(" (доп)")
+    }
 
     Box(
         modifier = Modifier
             .width(columnWidth)
             .fillMaxHeight(),
     ) {
+        if (isAdditional) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(DarkColumnColor),
+            )
+        }
+
         Box(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
@@ -516,10 +538,8 @@ private fun RegenEventColumn(
         )
 
         Column(modifier = Modifier.fillMaxSize()) {
-            RegenValueCell(
-                (if (event.isEstimated) "≈ " else "") + Decimal(event.distanceSincePrevKm, 1),
-                fontSize,
-            )
+            RegenValueCell(Decimal(event.startOdometerKm, 0), fontSize)
+            RegenValueCell(distanceText, fontSize)
             RegenValueCell(Decimal(event.sootStartG, 1), fontSize)
             RegenValueCell(Decimal(event.avgDpHpa, 1), fontSize)
             RegenValueCell(Decimal(event.maxDpHpa, 1), fontSize)

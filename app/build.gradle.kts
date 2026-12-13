@@ -21,8 +21,8 @@ android {
         applicationId = "com.kiamonitor.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 20
-        versionName = "0.9.0"
+        versionCode = 23
+        versionName = "0.9.3"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
@@ -69,6 +69,10 @@ android {
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
         }
+    }
+
+    testOptions {
+        unitTests.isReturnDefaultValues = true
     }
 }
 

@@ -21,13 +21,56 @@ data class AdapterInfo(
     val voltage: Double? = null,
 )
 
+/** Статус обмена, попадающий в TXT-мету и колонку status в CSV. */
+enum class LogStatus(val wire: String) {
+    OK("ok"),
+    NO_DATA("no_data"),
+    NO_RESPONSE("no_response"),
+    TIMEOUT("timeout"),
+    BUFFER_FULL("buffer_full"),
+    ERROR("error"),
+    PARTIAL("partial"),
+}
+
+/** Одна запись комбинированного журнала: команда, ответ, пауза, информационное событие или ошибка. */
 data class LogEntry(
     val timestamp: Long,
     val direction: Direction,
     val text: String,
+    val elapsedMs: Long = 0L,
+    val durationMs: Long? = null,
+    val description: String = "",
+    val status: LogStatus? = null,
+    val service: Int? = null,
+    val pids: List<Int> = emptyList(),
+    val ecu: String = "",
+    val readKind: ReadKind? = null,
+    val mode: PollMode? = null,
+    val id: Long = 0L,
 ) {
-    enum class Direction { TX, RX, INFO, ERROR }
+    enum class Direction { TX, RX, PAUSE, INFO, ERROR }
+
+    /** Тип чтения: AT-команда, одиночный PID, multi-PID или произвольный запрос. */
+    enum class ReadKind(val wire: String) {
+        AT("at"),
+        SINGLE("single"),
+        MULTI("multi"),
+        RAW("raw"),
+    }
 }
+
+/** Событие обмена, которое клиент ELM327 передаёт контроллеру; метки времени ставит ObdController. */
+data class LogEvent(
+    val direction: LogEntry.Direction,
+    val text: String,
+    val durationMs: Long? = null,
+    val description: String = "",
+    val status: LogStatus? = null,
+    val service: Int? = null,
+    val pids: List<Int> = emptyList(),
+    val ecu: String = "",
+    val readKind: LogEntry.ReadKind? = null,
+)
 
 data class PidReading(
     val pid: Int,

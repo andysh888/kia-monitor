@@ -7,6 +7,7 @@ package com.kiamonitor.app
 
 import android.app.Application
 import com.kiamonitor.app.data.HistoryDatabase
+import com.kiamonitor.app.obd.ObdController
 import com.kiamonitor.app.settings.PowerState
 import com.kiamonitor.app.settings.SettingsRepository
 import kotlinx.coroutines.CoroutineScope
@@ -24,6 +25,7 @@ class KiaMonitorApplication : Application() {
         SettingsRepository.init(this)
         HistoryDatabase.init(this)
         PowerState.init(this)
+        ObdController.init(this)
         scope.launch { HistoryDatabase.deleteAnomalousRegenEvents() }
     }
 }

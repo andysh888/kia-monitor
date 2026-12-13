@@ -5,13 +5,15 @@
  */
 package com.kiamonitor.app.obd
 
+import android.os.SystemClock
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.io.IOException
 
 class Elm327Client(
     private val transport: ObdTransport,
-    private val onLog: (LogEntry.Direction, String) -> Unit = { _, _ -> },
+    private val onLog: (LogEvent) -> Unit = {},
+    private val elapsedMs: () -> Long = { SystemClock.elapsedRealtime() },
 ) {
 
     private val mutex = Mutex()
@@ -35,15 +37,15 @@ class Elm327Client(
         )
 
         for ((command, timeout) in setup) {
-            execute(command, timeout)
+            execute(command, timeout, atMeta(command))
         }
 
-        val firmware = execute("ATI", 2500L).getOrDefault("").firstMeaningfulLine()
-        val protocol = execute("ATDP", 2500L).getOrDefault("").firstMeaningfulLine()
-        val protocolNumber = execute("ATDPN", 2500L).getOrDefault("")
+        val firmware = execute("ATI", 2500L, atMeta("ATI")).getOrDefault("").firstMeaningfulLine()
+        val protocol = execute("ATDP", 2500L, atMeta("ATDP")).getOrDefault("").firstMeaningfulLine()
+        val protocolNumber = execute("ATDPN", 2500L, atMeta("ATDPN")).getOrDefault("")
             .firstMeaningfulLine()
             .filter { it.isDigit() }
-        val voltageRaw = execute("ATRV", 2500L).getOrDefault("")
+        val voltageRaw = execute("ATRV", 2500L, atMeta("ATRV")).getOrDefault("")
         val voltage = Regex("""(\d+(?:[.,]\d+)?)\s*V""")
             .find(voltageRaw)
             ?.groupValues
@@ -65,7 +67,12 @@ class Elm327Client(
     suspend fun sendRaw(command: String, timeoutMs: Long = 2000L): Result<String> {
         val normalized = command.trim()
         if (normalized.isEmpty()) return Result.success("")
-        return execute(normalized, timeoutMs)
+        val meta = if (normalized.uppercase().startsWith("AT")) {
+            atMeta(normalized)
+        } else {
+            LogMeta(description = "команда терминала", readKind = LogEntry.ReadKind.RAW)
+        }
+        return execute(normalized, timeoutMs, meta)
     }
 
     /** Запрашивает Mode 01 PID у ECM и возвращает декодированные байты данных или null. */
@@ -73,7 +80,11 @@ class Elm327Client(
         if (!setHeadersLocked(true)) return@withLock null
         if (!ensureEcuLocked(ObdEcu.ECM)) return@withLock null
 
-        val raw = executeLocked("01%02X".format(pid), 1500L).getOrElse {
+        val raw = executeLocked(
+            command = "01%02X".format(pid),
+            timeoutMs = 1500L,
+            meta = pidMeta(0x01, listOf(pid), ObdEcu.ECM, LogEntry.ReadKind.SINGLE),
+        ).getOrElse {
             return@withLock null
         }
         if (raw.isErrorResponse()) return@withLock null
@@ -117,7 +128,16 @@ class Elm327Client(
                 )
             }
 
-            val raw = executeLocked(definition.command, 3000L).getOrElse {
+            val raw = executeLocked(
+                command = definition.command,
+                timeoutMs = 1500L,
+                meta = pidMeta(
+                    definition.service,
+                    listOf(definition.pid),
+                    definition.ecu,
+                    LogEntry.ReadKind.SINGLE,
+                ),
+            ).getOrElse {
                 return@withLock Result.failure(it)
             }
             val frames = if (raw.isErrorResponse()) {
@@ -157,7 +177,7 @@ class Elm327Client(
      */
     suspend fun queryMulti(
         requests: List<ObdRequest>,
-        timeoutMs: Long = 4000L,
+        timeoutMs: Long = 1500L,
     ): List<ObdResponse> = mutex.withLock {
         if (requests.isEmpty()) return@withLock emptyList()
         if (!setHeadersLocked(true)) {
@@ -173,9 +193,24 @@ class Elm327Client(
                 continue
             }
 
-            for (chunk in group.chunked(MAX_MULTI_PIDS)) {
+            val allowMulti = MultiPidState.canAttempt(service)
+            val chunks = if (allowMulti) {
+                group.chunked(MAX_MULTI_PIDS)
+            } else {
+                group.map { listOf(it) }
+            }
+            for (chunk in chunks) {
                 val command = multiCommand(service, chunk.map { it.pid })
-                val raw = executeLocked(command, timeoutMs).getOrNull()
+                val readKind = if (chunk.size > 1) {
+                    LogEntry.ReadKind.MULTI
+                } else {
+                    LogEntry.ReadKind.SINGLE
+                }
+                val raw = executeLocked(
+                    command = command,
+                    timeoutMs = timeoutMs,
+                    meta = pidMeta(service, chunk.map { it.pid }, ecu, readKind),
+                ).getOrNull()
                 val frames = if (raw == null || raw.isErrorResponse()) {
                     emptyList()
                 } else {
@@ -183,7 +218,13 @@ class Elm327Client(
                 }
 
                 val extracted = extractMultiData(frames, ecu, service, chunk)
-                if (chunk.size > 1) attemptedMulti += chunk
+                if (chunk.size > 1) {
+                    attemptedMulti += chunk
+                    MultiPidState.record(
+                        service = service,
+                        success = chunk.any { extracted[it] != null },
+                    )
+                }
                 for (request in chunk) {
                     responses += ObdResponse(request, extracted[request])
                 }
@@ -200,16 +241,25 @@ class Elm327Client(
             if (!fallbackLogged) {
                 fallbackLogged = true
                 onLog(
-                    LogEntry.Direction.INFO,
-                    "multi-PID fallback: недостающие PID опрашиваются по одному",
+                    LogEvent(
+                        direction = LogEntry.Direction.INFO,
+                        text = "multi-PID fallback: недостающие PID опрашиваются по одному",
+                    ),
                 )
             }
             if (!setHeadersLocked(true) || !ensureEcuLocked(request.ecu)) {
                 return@map ObdResponse(request, null)
             }
             val raw = executeLocked(
-                multiCommand(request.service, listOf(request.pid)),
-                timeoutMs,
+                command = multiCommand(request.service, listOf(request.pid)),
+                timeoutMs = timeoutMs,
+                meta = pidMeta(
+                    request.service,
+                    listOf(request.pid),
+                    request.ecu,
+                    LogEntry.ReadKind.SINGLE,
+                    prefix = "fallback: ",
+                ),
             ).getOrNull()
             val payload = if (raw == null || raw.isErrorResponse()) {
                 null
@@ -241,7 +291,16 @@ class Elm327Client(
             )
         }
 
-        val raw = executeLocked(request.command, 3000L).getOrElse {
+        val raw = executeLocked(
+            command = request.command,
+            timeoutMs = 3000L,
+            meta = pidMeta(
+                request.service,
+                listOf(request.pid),
+                request.ecu,
+                LogEntry.ReadKind.SINGLE,
+            ),
+        ).getOrElse {
             return@withLock Result.failure(it)
         }
         val frames = if (raw.isErrorResponse()) {
@@ -293,30 +352,69 @@ class Elm327Client(
         )
 
     /** Выполняет команду под мьютексом, сериализуя доступ к транспорту. */
-    private suspend fun execute(command: String, timeoutMs: Long): Result<String> =
-        mutex.withLock { executeLocked(command, timeoutMs) }
+    private suspend fun execute(
+        command: String,
+        timeoutMs: Long,
+        meta: LogMeta = LogMeta(),
+    ): Result<String> = mutex.withLock { executeLocked(command, timeoutMs, meta) }
 
     /** Отправляет команду транспорту без захвата мьютекса, пишет лог и превращает ответ-ошибку в failure. */
-    private suspend fun executeLocked(command: String, timeoutMs: Long): Result<String> {
-        onLog(LogEntry.Direction.TX, command)
+    private suspend fun executeLocked(
+        command: String,
+        timeoutMs: Long,
+        meta: LogMeta = LogMeta(),
+    ): Result<String> {
+        onLog(
+            LogEvent(
+                direction = LogEntry.Direction.TX,
+                text = command,
+                description = meta.description,
+                service = meta.service,
+                pids = meta.pids,
+                ecu = meta.ecu,
+                readKind = meta.readKind,
+            ),
+        )
 
+        val startedAt = elapsedMs()
         val result = runCatching { transport.request(command, timeoutMs) }
-        result
-            .onSuccess { response ->
-                val text = response.trim()
-                if (text.isCommandError()) {
-                    onLog(LogEntry.Direction.ERROR, "$command: $text")
-                } else {
-                    noteHeaderCommand(command)
-                    onLog(LogEntry.Direction.RX, text)
-                }
-            }
-            .onFailure { error ->
-                onLog(
-                    LogEntry.Direction.ERROR,
-                    "$command: ${error.message ?: error.javaClass.simpleName}",
-                )
-            }
+        val duration = (elapsedMs() - startedAt).coerceAtLeast(0L)
+        val status = statusOf(result)
+        val text = result.getOrNull()?.trim()
+
+        if (text != null && text.isNotEmpty() && !text.isCommandError()) {
+            noteHeaderCommand(command)
+            onLog(
+                LogEvent(
+                    direction = LogEntry.Direction.RX,
+                    text = text,
+                    durationMs = duration,
+                    description = meta.description,
+                    status = status,
+                    service = meta.service,
+                    pids = meta.pids,
+                    ecu = meta.ecu,
+                    readKind = meta.readKind,
+                ),
+            )
+        } else {
+            val message = text?.takeIf { it.isNotEmpty() }
+                ?: result.exceptionOrNull()?.let { it.message ?: it.javaClass.simpleName }
+                ?: "нет ответа"
+            onLog(
+                LogEvent(
+                    direction = LogEntry.Direction.ERROR,
+                    text = "$command: $message",
+                    durationMs = duration,
+                    description = meta.description,
+                    status = status,
+                    service = meta.service,
+                    pids = meta.pids,
+                    ecu = meta.ecu,
+                    readKind = meta.readKind,
+                ),
+            )
+        }
 
         val response = result.getOrNull()
         if (response != null && response.trim().isCommandError()) {
@@ -325,10 +423,88 @@ class Elm327Client(
         return result
     }
 
+    /** Определяет статус обмена по исключению или тексту ответа адаптера. */
+    private fun statusOf(result: Result<String>): LogStatus {
+        val error = result.exceptionOrNull()
+        if (error != null) {
+            val message = error.message.orEmpty().lowercase()
+            val timeout = message.contains("таймаут") ||
+                message.contains("timeout") ||
+                message.contains("timed out")
+            return if (timeout) LogStatus.TIMEOUT else LogStatus.NO_RESPONSE
+        }
+
+        val text = result.getOrNull().orEmpty().trim()
+        if (text.isEmpty()) return LogStatus.NO_RESPONSE
+        val upper = text.uppercase()
+        return when {
+            upper.contains("BUFFER FULL") -> LogStatus.BUFFER_FULL
+            upper.contains("NO DATA") -> LogStatus.NO_DATA
+            text.isCommandError() || text.isErrorResponse() -> LogStatus.ERROR
+            else -> LogStatus.OK
+        }
+    }
+
+    /** Описание AT-команды для меты журнала. */
+    private fun atDescription(command: String): String {
+        val normalized = command.trim().uppercase().replace(" ", "")
+        return when {
+            normalized == "ATZ" -> "AT: сброс адаптера"
+            normalized == "ATE0" -> "AT: эхо выключено"
+            normalized == "ATS0" -> "AT: пробелы выключены"
+            normalized == "ATH1" -> "AT: заголовки включены"
+            normalized == "ATH0" -> "AT: заголовки выключены"
+            normalized == "ATAT1" -> "AT: адаптивное время ожидания"
+            normalized == "ATSP6" -> "AT: протокол ISO 15765-4 (11/500)"
+            normalized == "ATAL" -> "AT: длинные сообщения разрешены"
+            normalized == "ATCAF1" -> "AT: автоформатирование включено"
+            normalized == "ATST32" -> "AT: таймаут ответа ST=32"
+            normalized == "ATI" -> "AT: версия адаптера"
+            normalized == "ATDP" -> "AT: описание протокола"
+            normalized == "ATDPN" -> "AT: номер протокола"
+            normalized == "ATRV" -> "AT: напряжение питания"
+            else -> "AT-команда"
+        }
+    }
+
+    private fun atMeta(command: String): LogMeta = LogMeta(
+        description = atDescription(command),
+        readKind = LogEntry.ReadKind.AT,
+    )
+
+    /** Описание и контекст чтения PID для меты журнала. */
+    private fun pidMeta(
+        service: Int,
+        pids: List<Int>,
+        ecu: ObdEcu,
+        readKind: LogEntry.ReadKind,
+        prefix: String = "",
+    ): LogMeta {
+        val pidText = pids.joinToString(", ") { pid ->
+            if (service == 0x22) "%04X".format(pid) else "%02X".format(pid)
+        }
+        val head = if (pids.size > 1) "чтение ${pids.size} PID: $pidText" else "чтение PID $pidText"
+        return LogMeta(
+            description = "$prefix$head, Mode %02X, ${ecu.name}".format(service),
+            service = service,
+            pids = pids,
+            ecu = ecu.requestHeader,
+            readKind = readKind,
+        )
+    }
+
     /** Включает или выключает вывод заголовков (ATH1/ATH0) при изменении состояния. */
     private suspend fun setHeadersLocked(enabled: Boolean): Boolean {
         if (headersEnabled == enabled) return true
-        val result = executeLocked(if (enabled) "ATH1" else "ATH0", 1500L)
+        val command = if (enabled) "ATH1" else "ATH0"
+        val result = executeLocked(
+            command = command,
+            timeoutMs = 1500L,
+            meta = LogMeta(
+                description = if (enabled) "AT: заголовки включены" else "AT: заголовки выключены",
+                readKind = LogEntry.ReadKind.AT,
+            ),
+        )
         if (result.isSuccess) headersEnabled = enabled
         return result.isSuccess
     }
@@ -336,7 +512,15 @@ class Elm327Client(
     /** Переключает заголовок запроса на нужный ECU через ATSH, если он ещё не установлен. */
     private suspend fun ensureEcuLocked(ecu: ObdEcu): Boolean {
         if (currentHeader.equals(ecu.requestHeader, ignoreCase = true)) return true
-        val result = executeLocked("ATSH ${ecu.requestHeader}", 1500L)
+        val result = executeLocked(
+            command = "ATSH ${ecu.requestHeader}",
+            timeoutMs = 1500L,
+            meta = LogMeta(
+                description = "AT: выбор ECU ${ecu.name} (${ecu.requestHeader})",
+                ecu = ecu.requestHeader,
+                readKind = LogEntry.ReadKind.AT,
+            ),
+        )
         if (result.isSuccess) currentHeader = ecu.requestHeader
         return result.isSuccess
     }
@@ -462,6 +646,15 @@ class Elm327Client(
         val offset = if (service == 0x22) 3 else 2
         return if (payload.size < offset) null else payload.copyOfRange(offset, payload.size)
     }
+
+    /** Контекст команды для журнала: описание, PID, ECU и тип чтения. */
+    private data class LogMeta(
+        val description: String = "",
+        val service: Int? = null,
+        val pids: List<Int> = emptyList(),
+        val ecu: String = "",
+        val readKind: LogEntry.ReadKind? = null,
+    )
 
     private companion object {
         const val MAX_MULTI_PIDS = 5

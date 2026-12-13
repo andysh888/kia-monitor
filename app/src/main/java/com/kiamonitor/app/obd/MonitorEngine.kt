@@ -23,6 +23,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import java.util.Locale
 
 object MonitorEngine {
 
@@ -98,6 +99,7 @@ object MonitorEngine {
             MonitorRepository.setLive(true)
             var nextPollAt = SystemClock.elapsedRealtime()
             var nextSaveAt = nextPollAt + SAVE_INTERVAL_MS
+            var lastMode: PollMode? = null
 
             try {
                 while (isActive) {
@@ -113,12 +115,27 @@ object MonitorEngine {
                     when {
                         now >= nextPollAt -> {
                             val mode = currentMode(settings)
-                            val block = PollScheduler.nextBlock(mode)
+                            ObdController.pollMode = mode
+                            if (mode != lastMode) {
+                                lastMode = mode
+                                ObdController.addInfo("mode=${mode.name}")
+                            }
+                            val multiAvailable = settings.multiPid && (
+                                MultiPidState.canAttempt(0x01) ||
+                                    MultiPidState.canAttempt(0x21) ||
+                                    MultiPidState.canAttempt(0x22)
+                                )
+                            val singleRequests = mode == PollMode.REGEN || !multiAvailable
+                            val block = PollScheduler.nextBlock(mode, singleRequests)
                             pollBlock(block, mode, settings)
                             publishRegenState()
                             val finishedAt = SystemClock.elapsedRealtime()
                             val nextMode = currentMode(SettingsRepository.settings.value)
-                            nextPollAt = finishedAt + PollScheduler.intervalMs(nextMode)
+                            val interval = PollScheduler.intervalAfter(block, nextMode)
+                            nextPollAt = finishedAt + interval
+                            if (interval > 0L) {
+                                ObdController.addPause(interval, nextMode)
+                            }
                         }
 
                         now >= nextSaveAt -> {
@@ -198,7 +215,22 @@ object MonitorEngine {
         mode: PollMode,
         settings: OverlaySettings,
     ) {
-        val requests = resolveRequests(block)
+        val selector = block.parameters.firstOrNull { it.id == PollRegistry.selector.id }
+        if (selector != null) {
+            val selectorBlock = PollBlock(listOf(selector))
+            val selectorRequests = resolveRequests(selectorBlock)
+            if (selectorRequests.isNotEmpty()) {
+                val selectorResponses = ObdController.readMulti(selectorRequests)
+                applyResponses(selectorResponses, selectorBlock)
+            }
+        }
+
+        val remaining = block.copy(
+            parameters = block.parameters.filterNot { it.id == PollRegistry.selector.id },
+        )
+        if (remaining.parameters.isEmpty()) return
+
+        val requests = resolveRequests(remaining)
         if (requests.isEmpty()) return
 
         val responses = if (settings.multiPid) {
@@ -207,6 +239,21 @@ object MonitorEngine {
             requests.flatMap { ObdController.readMulti(listOf(it)) }
         }
 
+        applyResponses(responses, remaining)
+        applyOilFallback(remaining)
+
+        if (remaining.parameters.any { it.id == PollRegistry.egt.id }) {
+            afterEgtPoll(System.currentTimeMillis(), mode)
+        } else if (remaining.parameters.any { it.id == PollRegistry.coolant.id }) {
+            handleColdStart()
+        }
+    }
+
+    /** Декодирует и немедленно публикует ответы одного запроса/блока. */
+    private fun applyResponses(
+        responses: List<ObdResponse>,
+        block: PollBlock,
+    ) {
         val values = mutableListOf<Mode22Value>()
         val readings = mutableMapOf<Int, PidReading>()
 
@@ -240,13 +287,6 @@ object MonitorEngine {
         }
 
         applyValues(values, readings)
-        applyOilFallback(block)
-
-        if (block.parameters.any { it.id == PollRegistry.egt.id }) {
-            afterEgtPoll(System.currentTimeMillis(), mode)
-        } else if (block.parameters.any { it.id == PollRegistry.coolant.id }) {
-            handleColdStart()
-        }
     }
 
     /** Разрешает TCM-кандидатов и превращает параметры блока в конкретные запросы. */
@@ -419,6 +459,7 @@ object MonitorEngine {
         val odometer = latestOdometerKm ?: return
         HistoryDatabase.insertColdStart(System.currentTimeMillis(), odometer)
         coldStartChecked = true
+        ObdController.addInfo("cold start odometer=%.1fkm".format(Locale.US, odometer))
     }
 
     /** Детектирует пропущенную регенерацию по падению пробега и записывает оценочное событие. */
@@ -580,6 +621,10 @@ object MonitorEngine {
 
         maxDpSinceRegenHpa = latestDp
         updateReferenceDistance()
+
+        val egt = latestEgt2?.let { "%.0f°C".format(Locale.US, it) } ?: "—"
+        val distance = startDistance?.let { "%.1fkm".format(Locale.US, it) } ?: "—"
+        ObdController.addInfo("regen start egt2=$egt dist=$distance")
     }
 
     /** Завершает активную регенерацию: закрывает событие, сбрасывает флаги и обновляет эталон. */
@@ -587,6 +632,8 @@ object MonitorEngine {
         val startTs = regenStartTs ?: return
         val duration = ((wall - startTs) / 1000).coerceAtLeast(0)
         val completed = latestEgt2?.let { it < REGEN_END_EGT_C } ?: false
+
+        ObdController.addInfo("regen end duration=${duration}s completed=$completed")
 
         currentRegenId?.let { id ->
             HistoryDatabase.finishRegenEvent(
@@ -639,6 +686,7 @@ object MonitorEngine {
             ),
         )
         averages.values.forEach { it.reset() }
+        ObdController.addInfo("save sample")
     }
 
     private fun averaged(key: String, fallback: Double?): Double? =

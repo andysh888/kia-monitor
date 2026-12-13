@@ -60,6 +60,7 @@ import com.kiamonitor.app.obd.MonitorActivity
 import com.kiamonitor.app.overlay.FloatingIndicatorPreview
 import com.kiamonitor.app.overlay.RegenIndicatorView
 import com.kiamonitor.app.service.MonitorService
+import com.kiamonitor.app.ui.screens.LogScreen
 import com.kiamonitor.app.ui.screens.MonitoringScreen
 import com.kiamonitor.app.ui.screens.RegenHistoryScreen
 import com.kiamonitor.app.ui.screens.SettingsScreen
@@ -79,7 +80,7 @@ fun KiaMonitorApp(viewModel: MainViewModel) {
     val context = LocalContext.current
     val activity = context as? Activity
     var menuExpanded by remember { mutableStateOf(false) }
-    val pagerState = rememberPagerState(initialPage = ui.tab, pageCount = { 4 })
+    val pagerState = rememberPagerState(initialPage = ui.tab, pageCount = { 5 })
 
     LaunchedEffect(pagerState.currentPage) {
         if (ui.tab != pagerState.currentPage) {
@@ -346,7 +347,7 @@ fun KiaMonitorApp(viewModel: MainViewModel) {
                 .padding(innerPadding),
         ) {
             ScrollableTabRow(selectedTabIndex = pagerState.currentPage, edgePadding = 0.dp) {
-                listOf("Мониторинг", "История (сажа)", "История (прожиги)", "Настройки")
+                listOf("Мониторинг", "История (сажа)", "История (прожиги)", "Настройки", "Лог")
                     .forEachIndexed { index, title ->
                         Tab(
                             selected = pagerState.currentPage == index,
@@ -380,7 +381,7 @@ fun KiaMonitorApp(viewModel: MainViewModel) {
                     onReload = viewModel::loadHistory,
                 )
 
-                else -> SettingsScreen(
+                3 -> SettingsScreen(
                     ui = ui,
                     onSideChange = viewModel::setOverlaySide,
                     onAnchorChange = viewModel::setOverlayAnchor,
@@ -421,6 +422,16 @@ fun KiaMonitorApp(viewModel: MainViewModel) {
                         usageAccessLauncher.launch(Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS))
                     },
                     onExcludedPackagesChange = viewModel::setExcludedPackages,
+                )
+
+                else -> LogScreen(
+                    ui = ui,
+                    onClear = viewModel::clearLog,
+                    onToggleRecording = viewModel::setLogRecording,
+                    onShare = viewModel::shareLog,
+                    onExportCsv = viewModel::exportLogCsv,
+                    onTerminalInput = viewModel::setTerminalInput,
+                    onSend = viewModel::sendTerminal,
                 )
                 }
             }

@@ -11,7 +11,7 @@ class PollSchedulerTest {
     fun normalBlockContainsThreeHighAndTwoLowParameters() {
         PollScheduler.reset()
 
-        val block = PollScheduler.nextBlock(PollMode.NORMAL_NETWORK)
+        val block = PollScheduler.nextBlock(PollMode.NORMAL_NETWORK, singleRequests = false)
 
         assertEquals(5, block.parameters.size)
         assertEquals(
@@ -24,9 +24,18 @@ class PollSchedulerTest {
     fun normalBlockCyclesThroughAllGroups() {
         PollScheduler.reset()
 
-        val first = PollScheduler.nextBlock(PollMode.NORMAL_NETWORK).parameters.map { it.id }
-        val second = PollScheduler.nextBlock(PollMode.NORMAL_NETWORK).parameters.map { it.id }
-        val third = PollScheduler.nextBlock(PollMode.NORMAL_NETWORK).parameters.map { it.id }
+        val first = PollScheduler.nextBlock(
+            PollMode.NORMAL_NETWORK,
+            singleRequests = false,
+        ).parameters.map { it.id }
+        val second = PollScheduler.nextBlock(
+            PollMode.NORMAL_NETWORK,
+            singleRequests = false,
+        ).parameters.map { it.id }
+        val third = PollScheduler.nextBlock(
+            PollMode.NORMAL_NETWORK,
+            singleRequests = false,
+        ).parameters.map { it.id }
 
         assertNotEquals(first, second)
         assertTrue(third.contains("tcm"))
@@ -37,11 +46,27 @@ class PollSchedulerTest {
     fun regenBlockContainsSelectorAndOneOtherParameter() {
         PollScheduler.reset()
 
-        val first = PollScheduler.nextBlock(PollMode.REGEN)
-        val second = PollScheduler.nextBlock(PollMode.REGEN)
+        val first = PollScheduler.nextBlock(PollMode.REGEN, singleRequests = false)
+        val second = PollScheduler.nextBlock(PollMode.REGEN, singleRequests = false)
 
         assertEquals(listOf("tcm", "dpf_egt"), first.parameters.map { it.id })
         assertEquals(listOf("tcm", "dpf_dp"), second.parameters.map { it.id })
+    }
+
+    @Test
+    fun singleModePollsTcmThreeTimesThenOneOtherParameter() {
+        PollScheduler.reset()
+
+        val first = PollScheduler.nextBlock(PollMode.REGEN, singleRequests = true)
+        val second = PollScheduler.nextBlock(PollMode.REGEN, singleRequests = true)
+        val third = PollScheduler.nextBlock(PollMode.REGEN, singleRequests = true)
+        val fourth = PollScheduler.nextBlock(PollMode.REGEN, singleRequests = true)
+
+        assertEquals(listOf("tcm"), first.parameters.map { it.id })
+        assertEquals(listOf("tcm"), second.parameters.map { it.id })
+        assertEquals(listOf("tcm"), third.parameters.map { it.id })
+        assertEquals(1, fourth.parameters.size)
+        assertEquals("dpf_egt", fourth.parameters.first().id)
     }
 
     @Test

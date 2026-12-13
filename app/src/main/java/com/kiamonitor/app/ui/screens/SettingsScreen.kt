@@ -48,6 +48,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.kiamonitor.app.obd.ConnectionState
+import com.kiamonitor.app.obd.MultiPidCapability
 import com.kiamonitor.app.settings.OverlayAnchor
 import com.kiamonitor.app.settings.OverlaySide
 import com.kiamonitor.app.ui.UiState
@@ -479,7 +480,7 @@ private fun SamplingCard(
                 Column(modifier = Modifier.weight(1f)) {
                     Text("Не экономить аккумулятор", style = MaterialTheme.typography.bodyLarge)
                     Text(
-                        text = "Все параметры опрашиваются каждые 2 с. В базу пишется среднее за 60 с раз в 30 с.",
+                        text = "Опрос выполняется чаще. В базу пишется среднее за 60 с раз в минуту.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -511,14 +512,38 @@ private fun SamplingCard(
                 )
             }
 
+            val multiStatus = ui.multiPidStatus
+            val multiStatusText = if (!ui.settings.multiPid) {
+                "Сейчас: выключено"
+            } else {
+                "Mode 01: ${multiStatus.mode01.label()}, " +
+                    "Mode 21: ${multiStatus.mode21.label()}, " +
+                    "Mode 22: ${multiStatus.mode22.label()}"
+            }
+            val multiStatusColor = when {
+                !ui.settings.multiPid -> MaterialTheme.colorScheme.onSurfaceVariant
+                multiStatus.mode01 == MultiPidCapability.UNAVAILABLE ||
+                    multiStatus.mode21 == MultiPidCapability.UNAVAILABLE ||
+                    multiStatus.mode22 == MultiPidCapability.UNAVAILABLE ->
+                    MaterialTheme.colorScheme.error
+                multiStatus.mode01 == MultiPidCapability.AVAILABLE &&
+                    multiStatus.mode22 == MultiPidCapability.AVAILABLE -> Success
+                else -> MaterialTheme.colorScheme.onSurfaceVariant
+            }
+
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Column(modifier = Modifier.weight(1f)) {
-                    Text("Использовать multi-PID", style = MaterialTheme.typography.bodyLarge)
+                    Text("Использовать при возможности", style = MaterialTheme.typography.bodyLarge)
                     Text(
-                        text = "До 5 параметров в одном запросе. При ошибке адаптера — " +
-                            "повторный опрос по одному.",
+                        text = "Использовать при возможности: до 5 PID в одном запросе. " +
+                            "При старте выполняется до трёх проверок, затем одиночный опрос.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Text(
+                        text = multiStatusText,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = multiStatusColor,
                     )
                 }
                 Switch(
@@ -878,4 +903,11 @@ private fun PermissionRow(
             }
         }
     }
+}
+
+/** Человекочитаемый статус проверки multi-PID. */
+private fun MultiPidCapability.label(): String = when (this) {
+    MultiPidCapability.UNKNOWN -> "не проверялся"
+    MultiPidCapability.AVAILABLE -> "доступен"
+    MultiPidCapability.UNAVAILABLE -> "недоступен"
 }

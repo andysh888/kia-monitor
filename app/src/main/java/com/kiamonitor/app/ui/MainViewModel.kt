@@ -32,11 +32,14 @@ import com.kiamonitor.app.obd.AdapterInfo
 import com.kiamonitor.app.obd.ConnectionPolicy
 import com.kiamonitor.app.obd.ConnectionState
 import com.kiamonitor.app.obd.LogEntry
+import com.kiamonitor.app.obd.LogSession
 import com.kiamonitor.app.obd.Mode22Registry
 import com.kiamonitor.app.obd.Mode22Result
 import com.kiamonitor.app.obd.Mode22Value
 import com.kiamonitor.app.obd.MonitorEngine
 import com.kiamonitor.app.obd.MonitorRepository
+import com.kiamonitor.app.obd.MultiPidState
+import com.kiamonitor.app.obd.MultiPidStatus
 import com.kiamonitor.app.obd.ObdController
 import com.kiamonitor.app.obd.PidReading
 import com.kiamonitor.app.service.MonitorService
@@ -51,7 +54,6 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
-import java.io.File
 import java.util.Locale
 
 data class BtDevice(
@@ -82,9 +84,12 @@ data class UiState(
     val mode22Result: String? = null,
     val terminalInput: String = "",
     val log: List<LogEntry> = emptyList(),
+    val logRecording: Boolean = false,
+    val logSessions: List<LogSession> = emptyList(),
     val message: String? = null,
     val settings: OverlaySettings = OverlaySettings(),
     val pluggedIn: Boolean = false,
+    val multiPidStatus: MultiPidStatus = MultiPidStatus(),
     val overlayPermission: Boolean = false,
     val notificationPermission: Boolean = false,
     val batteryOptimizationIgnored: Boolean = false,
@@ -127,6 +132,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
         viewModelScope.launch {
+            ObdController.log.collect { entries ->
+                _ui.update { it.copy(log = entries) }
+            }
+        }
+        viewModelScope.launch {
+            ObdController.recording.collect { recording ->
+                _ui.update { it.copy(logRecording = recording) }
+            }
+        }
+        viewModelScope.launch {
+            ObdController.logSessions.collect { sessions ->
+                _ui.update { it.copy(logSessions = sessions) }
+            }
+        }
+        viewModelScope.launch {
             MonitorRepository.snapshot.collect { snapshot ->
                 _ui.update {
                     it.copy(
@@ -151,6 +171,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             PowerState.plugged.collect { plugged ->
                 _ui.update { it.copy(pluggedIn = plugged) }
+            }
+        }
+        viewModelScope.launch {
+            MultiPidState.status.collect { status ->
+                _ui.update { it.copy(multiPidStatus = status) }
             }
         }
         viewModelScope.launch {
@@ -241,6 +266,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _ui.update { it.copy(tab = index) }
         if (index == 1 || index == 2) {
             loadHistory()
+        }
+        if (index == 4) {
+            refreshLogSessions()
         }
     }
 
@@ -778,12 +806,48 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         ObdController.clearLog()
     }
 
+    /** Включает или выключает запись журнала в файл; включение создаёт новую сессию. */
+    fun setLogRecording(enabled: Boolean) {
+        ObdController.setRecording(enabled)
+    }
+
+    /** Перечитывает список сохранённых сессий журнала. */
+    fun refreshLogSessions() {
+        viewModelScope.launch(Dispatchers.IO) { ObdController.refreshSessions() }
+    }
+
+    /** Экспортирует текущий буфер журнала в CSV-файл и сообщает результат. */
+    fun exportLogCsv() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val file = ObdController.exportLogCsv(getApplication())
+            _ui.update {
+                it.copy(message = if (file != null) "CSV: ${file.name}" else "Журнал пуст")
+            }
+        }
+    }
+
     /**
-     * Экспортирует журнал обмена в CSV-файл.
+     * Готовит и открывает системное окно «Поделиться» для сессии или текущего буфера.
      *
-     * @return созданный файл или null при ошибке.
+     * @param sessionId идентификатор сессии; null — текущий буфер.
      */
-    fun exportLogCsv(): File? = ObdController.exportLogCsv(getApplication())
+    fun shareLog(sessionId: String?) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val intent = ObdController.buildShareIntent(getApplication(), sessionId)
+            if (intent == null) {
+                _ui.update { it.copy(message = "Не удалось подготовить лог") }
+                return@launch
+            }
+            runCatching {
+                getApplication<Application>().startActivity(
+                    Intent.createChooser(intent, "Поделиться логом")
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                )
+            }.onFailure {
+                _ui.update { it.copy(message = "Нет приложения для отправки") }
+            }
+        }
+    }
 
     /** Сбрасывает текущее сообщение для snackbar. */
     fun clearMessage() {

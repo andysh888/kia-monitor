@@ -14,8 +14,18 @@ object PollScheduler {
     private var highCursor = 0
     private var lowCursor = 0
     private var regenCursor = 0
+    private var singleCursor = 0
+    private var tcmBurst = 3
 
-    fun nextBlock(mode: PollMode): PollBlock = when (mode) {
+    /**
+     * Возвращает следующий блок опроса.
+     * @param mode текущий режим опроса.
+     * @param singleRequests true — одиночные запросы с серией из трёх TCM-опросов.
+     */
+    fun nextBlock(mode: PollMode, singleRequests: Boolean): PollBlock =
+        if (singleRequests) nextSingleBlock(mode) else nextMultiBlock(mode)
+
+    private fun nextMultiBlock(mode: PollMode): PollBlock = when (mode) {
         PollMode.REGEN -> {
             val (next, cursor) = take(PollRegistry.regenOther, 1, regenCursor)
             regenCursor = cursor
@@ -31,16 +41,48 @@ object PollScheduler {
         }
     }
 
+    /**
+     * Одиночный режим: три обращения к TCM подряд, затем один запрос к другому блоку.
+     * Так минимизируются переключения заголовков ECU.
+     */
+    private fun nextSingleBlock(mode: PollMode): PollBlock {
+        if (tcmBurst > 0) {
+            tcmBurst--
+            return PollBlock(listOf(PollRegistry.selector))
+        }
+
+        val pool = if (mode == PollMode.REGEN) {
+            PollRegistry.regenOther
+        } else {
+            (PollRegistry.normalHigh + PollRegistry.normalLow)
+                .filterNot { it.id == PollRegistry.selector.id }
+                .distinctBy { it.id }
+        }
+        val (next, cursor) = take(pool, 1, singleCursor)
+        singleCursor = cursor
+        tcmBurst = 3
+        return PollBlock(next)
+    }
+
     fun intervalMs(mode: PollMode): Long = when (mode) {
         PollMode.NORMAL_NETWORK -> NETWORK_INTERVAL_MS
         PollMode.NORMAL_BATTERY -> BATTERY_INTERVAL_MS
         PollMode.REGEN -> REGEN_INTERVAL_MS
     }
 
+    /** Для серии TCM пауза не нужна: три запроса к АКПП идут подряд. */
+    fun intervalAfter(block: PollBlock, mode: PollMode): Long {
+        val onlySelector = block.parameters.size == 1 &&
+            block.parameters.first().id == PollRegistry.selector.id
+        return if (onlySelector) 0L else intervalMs(mode)
+    }
+
     fun reset() {
         highCursor = 0
         lowCursor = 0
         regenCursor = 0
+        singleCursor = 0
+        tcmBurst = 3
     }
 
     private fun take(

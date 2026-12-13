@@ -45,6 +45,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -86,12 +87,21 @@ class MonitorService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var connectionJob: Job? = null
     private var alertJob: Job? = null
+    private var alertRepeatJob: Job? = null
     private var overlayVisibilityJob: Job? = null
     private var conflictJob: Job? = null
     private var overlay: OverlayController? = null
     private var overlayRequested: Boolean? = null
+    @Volatile
     private var alertActive = false
+
+    @Volatile
     private var lastAlertAt = 0L
+
+    @Volatile
+    private var lastSoundAt = 0L
+
+    @Volatile
     private var wasRegenActive = false
 
     @Volatile
@@ -106,6 +116,7 @@ class MonitorService : Service() {
             overlayRequested = SettingsRepository.settings.value.enabled
         }
         createNotificationChannel()
+        AlertPlayer.init(this)
         isRunning = true
     }
 
@@ -143,12 +154,15 @@ class MonitorService : Service() {
         connectionJob = null
         alertJob?.cancel()
         alertJob = null
+        alertRepeatJob?.cancel()
+        alertRepeatJob = null
         overlayVisibilityJob?.cancel()
         overlayVisibilityJob = null
         conflictJob?.cancel()
         conflictJob = null
         excludedAppActive = false
         AlertPlayer.stop()
+        AlertPlayer.release()
         cancelAlertNotification()
         MonitorEngine.stop()
         overlay?.hide()
@@ -298,56 +312,70 @@ class MonitorService : Service() {
         }
     }
 
-    /** Оповещает о начале прожига и повторяет звук/уведомление при стоянке на передаче P. */
+    /** Оповещает о начале прожига и мгновенно реагирует на перевод селектора в P. */
     private fun startAlertMonitor() {
         if (alertJob?.isActive == true) return
 
         alertJob = scope.launch {
-            while (isActive) {
-                val snapshot = MonitorRepository.snapshot.value
-                val updatedAt = snapshot.updatedAt
-                val fresh = updatedAt != null &&
-                    System.currentTimeMillis() - updatedAt < MonitorRepository.DATA_TIMEOUT_MS
-                val connected = ObdController.state.value is ConnectionState.Connected
-                val gear = snapshot.mode22["gear_position"]?.display
-                val active = connected && fresh && snapshot.regenActive && gear == "P"
-
-                if (snapshot.regenActive && !wasRegenActive) {
-                    if (SettingsRepository.settings.value.regenStartNotification) {
-                        withContext(Dispatchers.Main) {
-                            AlertPlayer.speak(this@MonitorService, "Прожиг")
-                        }
-                    }
-                }
-                wasRegenActive = snapshot.regenActive
-
-                if (!active) {
-                    if (alertActive) {
-                        alertActive = false
-                        withContext(Dispatchers.Main) {
-                            AlertPlayer.stop()
-                        }
-                        cancelAlertNotification()
-                    }
-                } else {
-                    val now = System.currentTimeMillis()
-                    if (!alertActive || now - lastAlertAt >= ALERT_REPEAT_MS) {
-                        val justStarted = !alertActive
-                        alertActive = true
-                        lastAlertAt = now
-                        withContext(Dispatchers.Main) {
-                            if (justStarted) {
-                                AlertPlayer.speak(this@MonitorService, "Активный прожиг!")
-                            } else {
-                                AlertPlayer.play(this@MonitorService)
-                            }
-                        }
-                    }
-                    showAlertNotification(snapshot)
-                }
-
-                delay(1_000L)
+            MonitorRepository.snapshot.collect { snapshot ->
+                evaluateAlert(snapshot)
             }
+        }
+
+        alertRepeatJob = scope.launch {
+            while (isActive) {
+                delay(2_000L)
+                if (alertActive &&
+                    System.currentTimeMillis() - lastAlertAt >= ALERT_REPEAT_MS
+                ) {
+                    lastAlertAt = System.currentTimeMillis()
+                    playAlertSound()
+                    showAlertNotification(MonitorRepository.snapshot.value)
+                }
+            }
+        }
+    }
+
+    /** Сравнивает снимок с прошлым состоянием и запускает/останавливает оповещение. */
+    private suspend fun evaluateAlert(snapshot: MonitorSnapshot) {
+        val updatedAt = snapshot.updatedAt
+        val fresh = updatedAt != null &&
+            System.currentTimeMillis() - updatedAt < MonitorRepository.DATA_TIMEOUT_MS
+        val connected = ObdController.state.value is ConnectionState.Connected
+        val gear = snapshot.mode22["gear_position"]?.display
+        val active = connected && fresh && snapshot.regenActive && gear == "P"
+
+        if (snapshot.regenActive && !wasRegenActive) {
+            if (SettingsRepository.settings.value.regenStartNotification) {
+                playAlertSound()
+            }
+        }
+        wasRegenActive = snapshot.regenActive
+
+        if (!active) {
+            if (alertActive) {
+                alertActive = false
+                withContext(Dispatchers.Main) { AlertPlayer.stop() }
+                cancelAlertNotification()
+            }
+            return
+        }
+
+        if (!alertActive) {
+            alertActive = true
+            lastAlertAt = System.currentTimeMillis()
+            playAlertSound()
+            showAlertNotification(snapshot)
+        }
+    }
+
+    /** Проигрывает звук, подавляя дублирующий сигнал при почти одновременном старте и P. */
+    private suspend fun playAlertSound() {
+        val now = System.currentTimeMillis()
+        if (now - lastSoundAt < 1_500L) return
+        lastSoundAt = now
+        withContext(Dispatchers.Main) {
+            AlertPlayer.playRegen(this@MonitorService)
         }
     }
 

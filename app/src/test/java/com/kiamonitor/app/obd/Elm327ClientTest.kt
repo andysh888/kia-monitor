@@ -193,4 +193,129 @@ class Elm327ClientTest {
         assertTrue(result.isFailure)
         assertNotNull(result.exceptionOrNull())
     }
+
+    @Test
+    fun logsTimedSinglePidExchange() = runBlocking {
+        val transport = FakeTransport(
+            mapOf(
+                "ATH1" to "OK",
+                "ATSH 7E0" to "OK",
+                "010C" to "7E8 04 41 0C 1A F8",
+            ),
+        )
+        val events = mutableListOf<LogEvent>()
+        var ticks = 0L
+        val client = Elm327Client(
+            transport,
+            { events += it },
+            {
+                ticks += 100L
+                ticks
+            },
+        )
+
+        client.queryMode01(0x0C)
+
+        val tx = events.first { it.direction == LogEntry.Direction.TX && it.text == "010C" }
+        assertEquals(LogEntry.ReadKind.SINGLE, tx.readKind)
+        assertEquals(1, tx.service)
+        assertEquals(listOf(0x0C), tx.pids)
+        assertEquals("7E0", tx.ecu)
+        assertTrue(tx.description.contains("PID 0C"))
+
+        val rx = events.first { it.text.startsWith("7E8") }
+        assertEquals(100L, rx.durationMs)
+        assertEquals(LogStatus.OK, rx.status)
+        assertEquals(LogEntry.Direction.RX, rx.direction)
+    }
+
+    @Test
+    fun logsMultiPidDescriptionAndPids() = runBlocking {
+        val transport = FakeTransport(
+            mapOf(
+                "ATH1" to "OK",
+                "01050D" to "7E8 05 41 05 7B 0D 32",
+            ),
+        )
+        val events = mutableListOf<LogEvent>()
+        val client = Elm327Client(transport, onLog = { events += it })
+
+        client.queryMulti(
+            listOf(
+                ObdRequest(0x01, 0x05, ObdEcu.ECM),
+                ObdRequest(0x01, 0x0D, ObdEcu.ECM),
+            ),
+        )
+
+        val tx = events.first { it.direction == LogEntry.Direction.TX && it.text == "01050D" }
+        assertEquals(LogEntry.ReadKind.MULTI, tx.readKind)
+        assertEquals(listOf(0x05, 0x0D), tx.pids)
+        assertTrue(tx.description.contains("2 PID"))
+
+        val rx = events.first { it.direction == LogEntry.Direction.RX }
+        assertEquals(LogStatus.OK, rx.status)
+        assertNotNull(rx.durationMs)
+    }
+
+    @Test
+    fun marksNoDataStatusForUnsupportedPid() = runBlocking {
+        val transport = FakeTransport(
+            mapOf(
+                "ATH1" to "OK",
+                "ATSH 7E0" to "OK",
+                "222180" to "NO DATA",
+            ),
+        )
+        val events = mutableListOf<LogEvent>()
+        val client = Elm327Client(transport, onLog = { events += it })
+
+        client.probeRequest("222180")
+
+        val rx = events.first { it.direction == LogEntry.Direction.RX && it.text == "NO DATA" }
+        assertEquals(LogStatus.NO_DATA, rx.status)
+    }
+
+    @Test
+    fun logsCommandErrorAsErrorEvent() = runBlocking {
+        val transport = FakeTransport(
+            mapOf(
+                "ATH1" to "OK",
+                "ATSH 7E0" to "OK",
+                "010C" to "?",
+            ),
+        )
+        val events = mutableListOf<LogEvent>()
+        val client = Elm327Client(transport, onLog = { events += it })
+
+        client.queryMode01(0x0C)
+
+        val error = events.first { it.direction == LogEntry.Direction.ERROR }
+        assertTrue(error.text.startsWith("010C"))
+        assertEquals(LogStatus.ERROR, error.status)
+    }
+
+    @Test
+    fun logsAtCommandDescriptions() = runBlocking {
+        val transport = FakeTransport(
+            mapOf(
+                "ATZ" to "ELM327 v1.5",
+                "ATH1" to "OK",
+                "ATSH 7E0" to "OK",
+                "ATI" to "ELM327 v1.5",
+                "ATDP" to "AUTO, ISO 15765-4 (CAN 11/500)",
+                "ATDPN" to "A6",
+                "ATRV" to "12.6V",
+            ),
+        )
+        val events = mutableListOf<LogEvent>()
+        val client = Elm327Client(transport, onLog = { events += it })
+
+        client.initialize()
+
+        val atz = events.first { it.direction == LogEntry.Direction.TX && it.text == "ATZ" }
+        assertEquals(LogEntry.ReadKind.AT, atz.readKind)
+        assertEquals("AT: сброс адаптера", atz.description)
+        val atrv = events.first { it.direction == LogEntry.Direction.TX && it.text == "ATRV" }
+        assertEquals("AT: напряжение питания", atrv.description)
+    }
 }
