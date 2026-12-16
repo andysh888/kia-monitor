@@ -26,6 +26,7 @@ class KiaMonitorApplication : Application() {
         HistoryDatabase.init(this)
         PowerState.init(this)
         ObdController.init(this)
+        ObdController.startAutoRecording()
         scope.launch { HistoryDatabase.deleteAnomalousRegenEvents() }
     }
 }

@@ -14,6 +14,7 @@ class Elm327Client(
     private val transport: ObdTransport,
     private val onLog: (LogEvent) -> Unit = {},
     private val elapsedMs: () -> Long = { SystemClock.elapsedRealtime() },
+    private val adaptiveAtst: AdaptiveAtstController? = null,
 ) {
 
     private val mutex = Mutex()
@@ -32,12 +33,20 @@ class Elm327Client(
             "ATSP6" to 15000L,
             "ATAL" to 1200L,
             "ATCAF1" to 1200L,
-            "ATST 32" to 1200L,
             "ATSH ${ObdEcu.ECM.requestHeader}" to 1200L,
         )
 
         for ((command, timeout) in setup) {
             execute(command, timeout, atMeta(command))
+        }
+        if (adaptiveAtst == null) {
+            execute("ATST 32", 1200L, atMeta("ATST 32"))
+        } else {
+            adaptiveAtst.onConnected()
+            mutex.withLock { applyPendingAtstLocked() }
+            if (adaptiveAtst.status.value.state == AtstState.DISABLED) {
+                execute("ATST 32", 1200L, atMeta("ATST 32"))
+            }
         }
 
         val firmware = execute("ATI", 2500L, atMeta("ATI")).getOrDefault("").firstMeaningfulLine()
@@ -72,30 +81,46 @@ class Elm327Client(
         } else {
             LogMeta(description = "команда терминала", readKind = LogEntry.ReadKind.RAW)
         }
-        return execute(normalized, timeoutMs, meta)
+        val result = execute(normalized, timeoutMs, meta)
+        if (result.isSuccess) {
+            adaptiveAtst?.onManualAtSetting(normalized)
+        }
+        return result
     }
 
     /** Запрашивает Mode 01 PID у ECM и возвращает декодированные байты данных или null. */
     suspend fun queryMode01(pid: Int): ByteArray? = mutex.withLock {
+        applyPendingAtstLocked()
         if (!setHeadersLocked(true)) return@withLock null
         if (!ensureEcuLocked(ObdEcu.ECM)) return@withLock null
 
-        val raw = executeLocked(
+        val result = executeLocked(
             command = "01%02X".format(pid),
             timeoutMs = 1500L,
             meta = pidMeta(0x01, listOf(pid), ObdEcu.ECM, LogEntry.ReadKind.SINGLE),
-        ).getOrElse {
-            return@withLock null
+        )
+        val raw = result.getOrNull()
+        val data = if (raw == null || raw.isErrorResponse()) {
+            null
+        } else {
+            Elm327Parser.parseServiceData(
+                raw = raw,
+                service = 0x01,
+                pid = pid,
+                headersEnabled = true,
+                headerLength = headerLength,
+            )
         }
-        if (raw.isErrorResponse()) return@withLock null
-
-        Elm327Parser.parseServiceData(
-            raw = raw,
+        recordSingleTransaction(
             service = 0x01,
             pid = pid,
-            headersEnabled = true,
-            headerLength = headerLength,
+            result = result,
+            raw = raw,
+            dataPresent = data != null && data.isNotEmpty(),
+            kind = AtstTransactionKind.MODE01_SHORT,
+            critical = false,
         )
+        data
     }
 
     /** Читает битовые маски поддерживаемых PID и возвращает список доступных PID. */
@@ -119,57 +144,113 @@ class Elm327Client(
     /** Выполняет запрос Mode 21/22 по определению PID и возвращает результат с кадрами и значениями. */
     suspend fun readMode22(definition: Mode22PidDefinition): Result<Mode22Result> =
         mutex.withLock {
-            if (!setHeadersLocked(true)) {
-                return@withLock Result.failure(IOException("Адаптер не принял команду ATH1"))
-            }
-            if (!ensureEcuLocked(definition.ecu)) {
-                return@withLock Result.failure(
-                    IOException("Адаптер не принял ATSH ${definition.ecu.requestHeader}"),
-                )
-            }
-
-            val raw = executeLocked(
-                command = definition.command,
-                timeoutMs = 1500L,
-                meta = pidMeta(
-                    definition.service,
-                    listOf(definition.pid),
-                    definition.ecu,
-                    LogEntry.ReadKind.SINGLE,
-                ),
-            ).getOrElse {
-                return@withLock Result.failure(it)
-            }
-            val frames = if (raw.isErrorResponse()) {
-                emptyList()
-            } else {
-                Elm327Parser.parseServiceFrames(
-                    raw = raw,
+            applyPendingAtstLocked()
+            var attempt = 0
+            while (true) {
+                val result = executeMode22Locked(definition)
+                val error = classifyMode22Error(result, definition)
+                recordSingleTransaction(
                     service = definition.service,
                     pid = definition.pid,
-                    headerLength = headerLength,
+                    result = result.raw,
+                    raw = result.rawText,
+                    dataPresent = result.data != null && result.data.isNotEmpty(),
+                    kind = kindForDefinition(definition),
+                    critical = isCriticalDefinition(definition),
+                    errorOverride = error,
+                    keyOverride = requestKey(definition.service, definition.pid),
                 )
-            }
-            val selected = frames.firstOrNull {
-                it.header.equals(definition.ecu.responseHeader, ignoreCase = true)
-            } ?: frames.firstOrNull()
-            val data = selected?.payload?.let { payload ->
-                val offset = if (definition.service == 0x22) 3 else 2
-                if (payload.size >= offset) payload.copyOfRange(offset, payload.size) else null
-            }
 
-            Result.success(
+                if (result.data != null || attempt >= 1 ||
+                    adaptiveAtst?.consumeCriticalRetry() != true
+                ) {
+                    return@withLock result.result
+                }
+
+                attempt++
+                applyPendingAtstLocked()
+            }
+            @Suppress("UNREACHABLE_CODE")
+            Result.failure(IOException("ATST retry failed"))
+        }
+
+    private suspend fun executeMode22Locked(
+        definition: Mode22PidDefinition,
+    ): Mode22Attempt {
+        if (!setHeadersLocked(true)) {
+            return Mode22Attempt(
+                result = Result.failure(IOException("Адаптер не принял команду ATH1")),
+                raw = Result.failure(IOException("Адаптер не принял команду ATH1")),
+                rawText = null,
+                data = null,
+            )
+        }
+        if (!ensureEcuLocked(definition.ecu)) {
+            return Mode22Attempt(
+                result = Result.failure(
+                    IOException("Адаптер не принял ATSH ${definition.ecu.requestHeader}"),
+                ),
+                raw = Result.failure(
+                    IOException("Адаптер не принял ATSH ${definition.ecu.requestHeader}"),
+                ),
+                rawText = null,
+                data = null,
+            )
+        }
+
+        val raw = executeLocked(
+            command = definition.command,
+            timeoutMs = 1500L,
+            meta = pidMeta(
+                definition.service,
+                listOf(definition.pid),
+                definition.ecu,
+                LogEntry.ReadKind.SINGLE,
+            ),
+        )
+        val rawText = raw.getOrNull()
+        val frames = if (rawText == null || rawText.isErrorResponse()) {
+            emptyList()
+        } else {
+            Elm327Parser.parseServiceFrames(
+                raw = rawText,
+                service = definition.service,
+                pid = definition.pid,
+                headerLength = headerLength,
+            )
+        }
+        val selected = frames.firstOrNull {
+            it.header.equals(definition.ecu.responseHeader, ignoreCase = true)
+        } ?: frames.firstOrNull()
+        val data = selected?.payload?.let { payload ->
+            val offset = if (definition.service == 0x22) 3 else 2
+            if (payload.size >= offset) payload.copyOfRange(offset, payload.size) else null
+        }
+
+        return Mode22Attempt(
+            result = Result.success(
                 Mode22Result(
                     command = definition.command,
                     supported = frames.isNotEmpty(),
                     frames = frames.map(::toMode22Frame),
-                    rawResponse = raw.trim(),
+                    rawResponse = rawText?.trim().orEmpty(),
                     values = data?.let { definition.decode(it) }.orEmpty(),
                     title = definition.title,
                     note = definition.note,
                 ),
-            )
-        }
+            ),
+            raw = raw,
+            rawText = rawText,
+            data = data,
+        )
+    }
+
+    private data class Mode22Attempt(
+        val result: Result<Mode22Result>,
+        val raw: Result<String>,
+        val rawText: String?,
+        val data: ByteArray?,
+    )
 
     /**
      * Отправляет несколько PID одной командой в пределах одного ECU и service.
@@ -180,6 +261,7 @@ class Elm327Client(
         timeoutMs: Long = 1500L,
     ): List<ObdResponse> = mutex.withLock {
         if (requests.isEmpty()) return@withLock emptyList()
+        applyPendingAtstLocked()
         if (!setHeadersLocked(true)) {
             return@withLock requests.map { ObdResponse(it, null) }
         }
@@ -206,27 +288,58 @@ class Elm327Client(
                 } else {
                     LogEntry.ReadKind.SINGLE
                 }
-                val raw = executeLocked(
-                    command = command,
-                    timeoutMs = timeoutMs,
-                    meta = pidMeta(service, chunk.map { it.pid }, ecu, readKind),
-                ).getOrNull()
-                val frames = if (raw == null || raw.isErrorResponse()) {
-                    emptyList()
-                } else {
-                    Elm327Parser.parseMessagePayloads(raw, headerLength)
-                }
+                val meta = pidMeta(service, chunk.map { it.pid }, ecu, readKind)
+                val raw = executeLocked(command, timeoutMs, meta)
+                val extracted = extractMultiChunk(raw.getOrNull(), ecu, service, chunk)
 
-                val extracted = extractMultiData(frames, ecu, service, chunk)
                 if (chunk.size > 1) {
                     attemptedMulti += chunk
+                    val full = chunk.all { extracted[it] != null }
+                    adaptiveAtst?.onMultiTransaction(
+                        AtstTransaction(
+                            key = chunk.joinToString("|") {
+                                requestKey(it.service, it.pid)
+                            },
+                            kind = multiKind(service, chunk),
+                            success = full,
+                            error = if (full) AtstError.NONE else AtstError.INCOMPLETE_DATA,
+                            multi = true,
+                            fullResponse = full,
+                            service = service,
+                        ),
+                    )
+
+                    val extractedFinal = if (adaptiveAtst?.consumeMultiRetry() == true) {
+                        applyPendingAtstLocked()
+                        val retryRaw = executeLocked(command, timeoutMs, meta)
+                        extractMultiChunk(retryRaw.getOrNull(), ecu, service, chunk)
+                    } else {
+                        extracted
+                    }
+                    applyPendingAtstLocked()
                     MultiPidState.record(
                         service = service,
-                        success = chunk.any { extracted[it] != null },
+                        success = chunk.any { extractedFinal[it] != null },
                     )
-                }
-                for (request in chunk) {
-                    responses += ObdResponse(request, extracted[request])
+                    for (request in chunk) {
+                        responses += ObdResponse(request, extractedFinal[request])
+                    }
+                } else {
+                    val request = chunk.first()
+                    val dataPresent = extracted[request] != null
+                    recordSingleTransaction(
+                        service = request.service,
+                        pid = request.pid,
+                        result = raw,
+                        raw = raw.getOrNull(),
+                        dataPresent = dataPresent,
+                        kind = singleKind(request.service, request.pid),
+                        critical = isCritical(request.service, request.pid),
+                        keyOverride = requestKey(request.service, request.pid),
+                    )
+                    for (requestItem in chunk) {
+                        responses += ObdResponse(requestItem, extracted[requestItem])
+                    }
                 }
             }
         }
@@ -250,7 +363,7 @@ class Elm327Client(
             if (!setHeadersLocked(true) || !ensureEcuLocked(request.ecu)) {
                 return@map ObdResponse(request, null)
             }
-            val raw = executeLocked(
+            val result = executeLocked(
                 command = multiCommand(request.service, listOf(request.pid)),
                 timeoutMs = timeoutMs,
                 meta = pidMeta(
@@ -260,7 +373,8 @@ class Elm327Client(
                     LogEntry.ReadKind.SINGLE,
                     prefix = "fallback: ",
                 ),
-            ).getOrNull()
+            )
+            val raw = result.getOrNull()
             val payload = if (raw == null || raw.isErrorResponse()) {
                 null
             } else {
@@ -271,7 +385,18 @@ class Elm327Client(
                         Elm327Parser.matchesService(frame.payload, request.service, request.pid)
                 }?.payload
             }
-            ObdResponse(request, payload?.let { extractData(it, request.service) })
+            val data = payload?.let { extractData(it, request.service) }
+            recordSingleTransaction(
+                service = request.service,
+                pid = request.pid,
+                result = result,
+                raw = raw,
+                dataPresent = data != null,
+                kind = singleKind(request.service, request.pid),
+                critical = isCritical(request.service, request.pid),
+                keyOverride = requestKey(request.service, request.pid),
+            )
+            ObdResponse(request, data)
         }
     }
 
@@ -352,6 +477,148 @@ class Elm327Client(
         )
 
     /** Выполняет команду под мьютексом, сериализуя доступ к транспорту. */
+    /** Отправляет следующую ступень ATST, если контроллер её запросил. */
+    private suspend fun applyPendingAtstLocked() {
+        val adaptive = adaptiveAtst ?: return
+        val step = adaptive.takePendingStep() ?: return
+        val result = executeLocked(
+            command = "ATST ${step.code}",
+            timeoutMs = 1200L,
+            meta = LogMeta(
+                description = "AT: таймаут ответа ST=${step.code}",
+                readKind = LogEntry.ReadKind.AT,
+            ),
+        )
+        adaptive.onAtstCommandResult(step, result.isSuccess)
+    }
+
+    /** Передаёт контроллеру ATST результат одиночной диагностической транзакции. */
+    private suspend fun recordSingleTransaction(
+        service: Int,
+        pid: Int,
+        result: Result<String>,
+        raw: String?,
+        dataPresent: Boolean,
+        kind: AtstTransactionKind,
+        critical: Boolean,
+        errorOverride: AtstError? = null,
+        keyOverride: String? = null,
+    ) {
+        val adaptive = adaptiveAtst ?: return
+        val success = result.isSuccess && dataPresent
+        adaptive.onTransaction(
+            AtstTransaction(
+                key = keyOverride ?: requestKey(service, pid),
+                kind = kind,
+                success = success,
+                error = errorOverride ?: classifyError(result, raw, dataPresent),
+                multi = false,
+                critical = critical,
+                fullResponse = dataPresent,
+                service = service,
+            ),
+        )
+        applyPendingAtstLocked()
+    }
+
+    private fun classifyError(
+        result: Result<String>,
+        raw: String?,
+        dataPresent: Boolean,
+    ): AtstError {
+        if (result.isSuccess && dataPresent) return AtstError.NONE
+        if (result.exceptionOrNull() is kotlinx.coroutines.CancellationException) {
+            return AtstError.CANCELLED
+        }
+
+        val message = result.exceptionOrNull()?.message.orEmpty().lowercase()
+        if (message.contains("bluetooth") ||
+            message.contains("socket") ||
+            message.contains("closed")
+        ) {
+            return AtstError.BLUETOOTH
+        }
+        if (message.contains("таймаут") || message.contains("timeout")) {
+            return AtstError.HOST_TIMEOUT
+        }
+
+        val upper = raw?.uppercase().orEmpty()
+        return when {
+            upper.contains("7F") -> AtstError.NRC
+            upper.contains("NO DATA") -> AtstError.NO_DATA
+            upper.contains("NO RESPONSE") -> AtstError.NO_RESPONSE
+            upper.contains("BUFFER FULL") || upper.contains("CAN ERROR") ->
+                AtstError.NO_RESPONSE
+            upper.contains("?") -> AtstError.COMMAND_ERROR
+            result.isFailure -> AtstError.NO_RESPONSE
+            else -> AtstError.INCOMPLETE_DATA
+        }
+    }
+
+    private fun classifyMode22Error(
+        attempt: Mode22Attempt,
+        definition: Mode22PidDefinition,
+    ): AtstError {
+        if (attempt.data != null && attempt.result.isSuccess) return AtstError.NONE
+        val upper = attempt.rawText?.uppercase().orEmpty()
+        if (upper.contains("7F") &&
+            (upper.contains("7F2211") || upper.contains("7F 22 11"))
+        ) {
+            return AtstError.NRC
+        }
+        return classifyError(attempt.raw, attempt.rawText, attempt.data != null)
+    }
+
+    private fun extractMultiChunk(
+        raw: String?,
+        ecu: ObdEcu,
+        service: Int,
+        chunk: List<ObdRequest>,
+    ): Map<ObdRequest, ByteArray> {
+        val frames = if (raw == null || raw.isErrorResponse()) {
+            emptyList()
+        } else {
+            Elm327Parser.parseMessagePayloads(raw, headerLength)
+        }
+        return extractMultiData(frames, ecu, service, chunk)
+    }
+
+    private fun requestKey(service: Int, pid: Int): String =
+        "%02X:%04X".format(service, pid)
+
+    private fun multiKind(service: Int, chunk: List<ObdRequest>): AtstTransactionKind {
+        if (chunk.any { it.service == 0x22 && it.pid == 0xED03 }) {
+            return AtstTransactionKind.ED03
+        }
+        if (chunk.any { it.service == 0x22 && it.pid == 0xE0F1 }) {
+            return AtstTransactionKind.EOF1
+        }
+        return if (service == 0x01) {
+            AtstTransactionKind.MULTI01
+        } else {
+            AtstTransactionKind.OTHER
+        }
+    }
+
+    private fun singleKind(service: Int, pid: Int): AtstTransactionKind = when {
+        service == 0x01 -> AtstTransactionKind.MODE01_SHORT
+        service == 0x21 -> AtstTransactionKind.TCM
+        service == 0x22 && pid == 0x01A0 -> AtstTransactionKind.TCM
+        service == 0x22 && pid == 0xED03 -> AtstTransactionKind.ED03
+        service == 0x22 && pid == 0xE0F1 -> AtstTransactionKind.EOF1
+        else -> AtstTransactionKind.OTHER
+    }
+
+    private fun kindForDefinition(definition: Mode22PidDefinition): AtstTransactionKind =
+        singleKind(definition.service, definition.pid)
+
+    private fun isCriticalDefinition(definition: Mode22PidDefinition): Boolean =
+        isCritical(definition.service, definition.pid)
+
+    private fun isCritical(service: Int, pid: Int): Boolean =
+        singleKind(service, pid) == AtstTransactionKind.TCM ||
+            (service == 0x22 && pid == 0xED03)
+
     private suspend fun execute(
         command: String,
         timeoutMs: Long,
@@ -458,7 +725,8 @@ class Elm327Client(
             normalized == "ATSP6" -> "AT: протокол ISO 15765-4 (11/500)"
             normalized == "ATAL" -> "AT: длинные сообщения разрешены"
             normalized == "ATCAF1" -> "AT: автоформатирование включено"
-            normalized == "ATST32" -> "AT: таймаут ответа ST=32"
+            normalized.startsWith("ATST") ->
+                "AT: таймаут ответа ST=${normalized.removePrefix("ATST")}"
             normalized == "ATI" -> "AT: версия адаптера"
             normalized == "ATDP" -> "AT: описание протокола"
             normalized == "ATDPN" -> "AT: номер протокола"

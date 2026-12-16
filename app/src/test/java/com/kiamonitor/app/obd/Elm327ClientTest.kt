@@ -61,6 +61,28 @@ class Elm327ClientTest {
     }
 
     @Test
+    fun initializeAppliesAdaptiveAtst32() = runBlocking {
+        val transport = FakeTransport(
+            mapOf(
+                "ATH1" to "OK",
+                "ATSH 7E0" to "OK",
+                "ATST 32" to "OK",
+                "ATI" to "ELM327 v1.5",
+                "ATDP" to "AUTO, ISO 15765-4 (CAN 11/500)",
+                "ATDPN" to "A6",
+                "ATRV" to "12.6V",
+            ),
+        )
+        val adaptive = AdaptiveAtstController(multiEnabled = { false })
+        val client = Elm327Client(transport, adaptiveAtst = adaptive)
+
+        client.initialize()
+
+        assertTrue(transport.commands.contains("ATST 32"))
+        assertEquals(200, adaptive.status.value.confirmedMs)
+    }
+
+    @Test
     fun queriesMode01WithHeaders() = runBlocking {
         val transport = FakeTransport(
             mapOf(

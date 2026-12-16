@@ -36,7 +36,6 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -246,15 +245,9 @@ private fun LogList(log: List<LogEntry>, modifier: Modifier) {
     }
 
     val listState = rememberLazyListState()
-    val atBottom by remember(log) {
-        derivedStateOf {
-            val lastVisible = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1
-            lastVisible >= log.lastIndex - 1
-        }
-    }
 
     LaunchedEffect(log.lastOrNull()?.id) {
-        if (atBottom && log.isNotEmpty()) {
+        if (log.isNotEmpty()) {
             listState.scrollToItem(log.lastIndex)
         }
     }

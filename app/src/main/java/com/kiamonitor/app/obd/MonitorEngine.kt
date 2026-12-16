@@ -110,6 +110,13 @@ object MonitorEngine {
 
                     val settings = SettingsRepository.settings.value
                     GearSelector.byteIndex = settings.gearByteIndex
+                    ObdController.adaptiveAtst.updateSafetyContext(
+                        regenActive = regenActive,
+                        regenSuspected = !regenActive && (latestEgt2 ?: 0.0) > 450.0,
+                        approachOrStop = latestSpeedKmh?.let { it <= 25.0 } ?: true,
+                        manualDiagnostics = ObdController.manualDiagnostics,
+                        reconnecting = ObdController.state.value is ConnectionState.Connecting,
+                    )
                     val now = SystemClock.elapsedRealtime()
 
                     when {

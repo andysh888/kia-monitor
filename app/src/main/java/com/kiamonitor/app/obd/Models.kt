@@ -19,6 +19,7 @@ data class AdapterInfo(
     val protocol: String = "",
     val protocolNumber: String = "",
     val voltage: Double? = null,
+    val atstMs: Int? = null,
 )
 
 /** Статус обмена, попадающий в TXT-мету и колонку status в CSV. */

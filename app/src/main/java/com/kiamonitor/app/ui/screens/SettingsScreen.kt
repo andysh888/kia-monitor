@@ -315,6 +315,11 @@ private fun AdapterCard(
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
+                    Text(
+                        text = "ATST: (${ui.adapterInfo.atstMs?.let { "$it мс" } ?: "— мс"})",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         TextButton(onClick = onDisconnect, enabled = !ui.isBusy) {
                             Text("Отключить")

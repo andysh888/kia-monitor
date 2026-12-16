@@ -21,8 +21,8 @@ android {
         applicationId = "com.kiamonitor.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 23
-        versionName = "0.9.3"
+        versionCode = 25
+        versionName = "0.9.3.2"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {

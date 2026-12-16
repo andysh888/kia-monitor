@@ -17,10 +17,12 @@ import com.kiamonitor.app.settings.SettingsRepository
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -32,6 +34,7 @@ object ObdController {
 
     private const val MAX_LOG_ENTRIES = 2000
     private const val LOG_PUBLISH_MS = 250L
+    private const val AUTO_RECORD_DURATION_MS = 5 * 60_000L
     private const val LOG_DIR = "logs"
     private const val FILE_PROVIDER_SUFFIX = ".fileprovider"
 
@@ -64,7 +67,18 @@ object ObdController {
     private var recordingRequested = false
 
     @Volatile
+    private var autoRecordingActive = false
+
+    private var autoRecordJob: Job? = null
+
+    @Volatile
     var pollMode: PollMode = PollMode.NORMAL_NETWORK
+
+    /** Адаптивный ATST: общий для клиента, движка и UI. */
+    val adaptiveAtst = AdaptiveAtstController(onLog = { addInfo(it) })
+
+    @Volatile
+    var manualDiagnostics: Boolean = false
 
     private var transport: BluetoothSppTransport? = null
     private var client: Elm327Client? = null
@@ -87,6 +101,14 @@ object ObdController {
             }
         }
         scope.launch { refreshSessions() }
+        scope.launch {
+            adaptiveAtst.status.collect { status ->
+                val connected = _state.value is ConnectionState.Connected
+                _adapterInfo.value = _adapterInfo.value.copy(
+                    atstMs = if (connected) status.confirmedMs else null,
+                )
+            }
+        }
     }
 
     /** Подключается к Bluetooth-устройству, создаёт клиент ELM327 и выполняет инициализацию. */
@@ -109,7 +131,11 @@ object ObdController {
         }
 
         transport = candidate
-        client = Elm327Client(candidate, onLog = { event -> logEvent(event) })
+        client = Elm327Client(
+            transport = candidate,
+            onLog = { event -> logEvent(event) },
+            adaptiveAtst = adaptiveAtst,
+        )
 
         val name = runCatching { device.name }.getOrNull().orEmpty().ifBlank { "ELM327" }
 
@@ -128,7 +154,9 @@ object ObdController {
 
         return catchingCancellation { current.initialize() }
             .onSuccess { info ->
-                _adapterInfo.value = info
+                _adapterInfo.value = info.copy(
+                    atstMs = adaptiveAtst.status.value.confirmedMs,
+                )
                 addInfo(
                     if (info.firmware.isBlank()) {
                         "Адаптер не ответил на ATI"
@@ -151,6 +179,7 @@ object ObdController {
         runCatching { transport?.disconnect() }
         transport = null
         client = null
+        adaptiveAtst.onDisconnected()
         _state.value = ConnectionState.Disconnected
         _adapterInfo.value = AdapterInfo()
         if (wasConnected) {
@@ -202,13 +231,23 @@ object ObdController {
     /** Отправляет произвольный hex-запрос Mode 21/22 и возвращает разобранный результат. */
     suspend fun probeRequest(input: String): Result<Mode22Result> {
         val current = client ?: return Result.failure(IllegalStateException("Нет подключения"))
-        return current.probeRequest(input)
+        manualDiagnostics = true
+        return try {
+            current.probeRequest(input)
+        } finally {
+            manualDiagnostics = false
+        }
     }
 
     /** Отправляет произвольную строковую команду адаптеру и возвращает его ответ. */
     suspend fun sendRaw(command: String): Result<String> {
         val current = client ?: return Result.failure(IllegalStateException("Нет подключения"))
-        return current.sendRaw(command)
+        manualDiagnostics = true
+        return try {
+            current.sendRaw(command)
+        } finally {
+            manualDiagnostics = false
+        }
     }
 
     /** Очищает буфер журнала; запись в файл при этом продолжается. */
@@ -221,9 +260,19 @@ object ObdController {
         addInfo("Буфер очищен")
     }
 
-    /** Включает или выключает запись журнала в файл; включение всегда создаёт новую сессию. */
+    /**
+     * Включает или выключает запись журнала в файл; включение всегда создаёт новую сессию.
+     *
+     * @param enabled требуемое состояние записи.
+     * @param automatic true — вызов из автозаписи первых минут, не отменяющий таймер.
+     */
     @Synchronized
-    fun setRecording(enabled: Boolean) {
+    fun setRecording(enabled: Boolean, automatic: Boolean = false) {
+        if (!automatic) {
+            autoRecordingActive = false
+            autoRecordJob?.cancel()
+            autoRecordJob = null
+        }
         if (enabled == recordingRequested) return
         val logRecorder = recorder
         if (logRecorder == null) {
@@ -261,6 +310,27 @@ object ObdController {
             scope.launch {
                 logRecorder.stopSession()
                 refreshSessions()
+            }
+        }
+    }
+
+    /**
+     * Запускает автоматическую запись лога на первые минуты после старта процесса.
+     * Если пользователь сам включил запись раньше, автозапись не вмешивается.
+     *
+     * @param durationMs длительность автозаписи.
+     */
+    @Synchronized
+    fun startAutoRecording(durationMs: Long = AUTO_RECORD_DURATION_MS) {
+        if (autoRecordingActive || recordingRequested) return
+        autoRecordingActive = true
+        setRecording(true, automatic = true)
+        autoRecordJob?.cancel()
+        autoRecordJob = scope.launch {
+            delay(durationMs)
+            if (autoRecordingActive) {
+                autoRecordingActive = false
+                setRecording(false, automatic = true)
             }
         }
     }
