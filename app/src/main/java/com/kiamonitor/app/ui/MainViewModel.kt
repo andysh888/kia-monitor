@@ -121,7 +121,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 if (state is ConnectionState.Connected) {
                     _ui.update { it.copy(isStale = false) }
                     MonitorEngine.start()
-                } else if (state is ConnectionState.Disconnected || state is ConnectionState.Failed) {
+                } else {
                     _ui.update { it.copy(isStale = true) }
                 }
             }
@@ -511,7 +511,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         ConnectionPolicy.allowReconnectNow()
         MonitorEngine.stop()
         viewModelScope.launch {
-            ObdController.disconnect()
+            ObdController.disconnect("Истекло время ожидания данных ECU")
             _ui.update {
                 it.copy(
                     isStale = true,
@@ -538,7 +538,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _ui.update {
                 it.copy(
                     isBusy = false,
-                    message = if (info?.firmware.isNullOrBlank()) {
+                    message = result.exceptionOrNull()?.message ?: if (info?.firmware.isNullOrBlank()) {
                         "Адаптер не ответил на ATI. Проверьте зажигание."
                     } else {
                         null
@@ -740,6 +740,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
      */
     fun setPowerAwareEconomy(enabled: Boolean) {
         SettingsRepository.update { it.copy(powerAwareEconomy = enabled) }
+    }
+
+    fun retestMultiPid() {
+        viewModelScope.launch { ObdController.retestMulti() }
     }
 
     fun setMultiPid(enabled: Boolean) {

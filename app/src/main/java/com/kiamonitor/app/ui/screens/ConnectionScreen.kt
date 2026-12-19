@@ -174,7 +174,7 @@ private fun ConnectionStatusCard(
 
                 is ConnectionState.Failed -> {
                     Text(
-                        text = connection.message,
+                        text = connection.description,
                         color = Danger,
                         style = MaterialTheme.typography.bodyMedium,
                     )
@@ -183,7 +183,7 @@ private fun ConnectionStatusCard(
                 is ConnectionState.Connecting -> {
                     LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
                     Text(
-                        text = "Открытие Bluetooth-канала и инициализация ELM327…",
+                        text = connection.description,
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )

@@ -431,8 +431,8 @@ class MonitorService : Service() {
         if (connectionJob?.isActive == true) return
 
         connectionJob = scope.launch {
-            var attempt = 0
             var connectedSince = 0L
+            var activeSession: ConnectionState.Connected? = null
             while (isActive) {
                 if (excludedAppActive) {
                     connectedSince = 0L
@@ -440,17 +440,22 @@ class MonitorService : Service() {
                     continue
                 }
 
-                if (ObdController.state.value is ConnectionState.Connected) {
-                    attempt = 0
+                val state = ObdController.state.value
+                if (state is ConnectionState.Connecting) {
+                    delay(500L)
+                    continue
+                }
+                if (state is ConnectionState.Connected) {
                     val now = System.currentTimeMillis()
-                    if (connectedSince == 0L) connectedSince = now
+                    if (connectedSince == 0L || activeSession !== state) connectedSince = now
+                    activeSession = state
                     val lastData = maxOf(
                         connectedSince,
                         MonitorRepository.snapshot.value.updatedAt ?: 0L,
                     )
                     if (now - lastData > MonitorRepository.DATA_TIMEOUT_MS) {
                         connectedSince = 0L
-                        ObdController.disconnect()
+                        ObdController.disconnect("Истекло время ожидания данных ECU")
                         ConnectionPolicy.allowReconnectNow()
                         continue
                     }
@@ -474,17 +479,16 @@ class MonitorService : Service() {
                 val adapter = getSystemService(BluetoothManager::class.java)?.adapter
                 val device = runCatching { adapter?.getRemoteDevice(address) }.getOrNull()
                 if (device != null) {
-                    val result = ObdController.connect(applicationContext, device)
+                    if (state is ConnectionState.Failed && !ObdController.awaitRetry(state)) continue
+                    if (excludedAppActive || SettingsRepository.deviceAddress != address) continue
+                    val result = ObdController.connect(applicationContext, device, automatic = true)
                     if (result.isSuccess) {
-                        attempt = 0
                         MonitorEngine.start()
-                        delay(1000L)
-                        continue
                     }
+                    continue
                 }
 
-                attempt++
-                delay(minOf(30_000L, 2_000L * attempt))
+                delay(2_000L)
             }
         }
     }

@@ -6,12 +6,23 @@ package com.kiamonitor.app.obd
 
 sealed interface ConnectionState {
     data object Disconnected : ConnectionState
-    data object Connecting : ConnectionState
+    data class Connecting(val stage: String, val attempt: Int, val previous: String? = null) : ConnectionState {
+        val description: String
+            get() = "$stage · попытка №$attempt" + (previous?.let { "\nПричина: $it" } ?: "")
+    }
     data class Connected(
         val deviceName: String,
         val address: String,
+        val session: Long = 0L,
     ) : ConnectionState
-    data class Failed(val message: String) : ConnectionState
+    data class Failed(
+        val message: String,
+        val attempt: Int = 1,
+        val retrySeconds: Int? = null,
+    ) : ConnectionState {
+        val description: String
+            get() = retrySeconds?.let { "Повтор №${attempt + 1} через $it с · $message" } ?: message
+    }
 }
 
 data class AdapterInfo(

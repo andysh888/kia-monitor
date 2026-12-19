@@ -98,6 +98,7 @@ fun SettingsScreen(
     onNoBatterySavingChange: (Boolean) -> Unit,
     onPowerAwareEconomyChange: (Boolean) -> Unit,
     onMultiPidChange: (Boolean) -> Unit,
+    onRetestMultiPid: () -> Unit,
     onColdStartThresholdChange: (Int) -> Unit,
     onAutoStartBackgroundChange: (Boolean) -> Unit,
     onRequestBluetoothPermissions: () -> Unit,
@@ -148,6 +149,7 @@ fun SettingsScreen(
             onNoBatterySavingChange = onNoBatterySavingChange,
             onPowerAwareEconomyChange = onPowerAwareEconomyChange,
             onMultiPidChange = onMultiPidChange,
+            onRetestMultiPid = onRetestMultiPid,
             onColdStartThresholdChange = onColdStartThresholdChange,
         )
 
@@ -332,12 +334,12 @@ private fun AdapterCard(
 
                 is ConnectionState.Connecting -> {
                     LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
-                    Text("Подключение…", style = MaterialTheme.typography.bodySmall)
+                    Text(connection.description, style = MaterialTheme.typography.bodySmall)
                 }
 
                 is ConnectionState.Failed -> {
                     Text(
-                        text = "Ошибка: ${connection.message}",
+                        text = connection.description,
                         color = MaterialTheme.colorScheme.error,
                         style = MaterialTheme.typography.bodySmall,
                     )
@@ -472,6 +474,7 @@ private fun SamplingCard(
     onNoBatterySavingChange: (Boolean) -> Unit,
     onPowerAwareEconomyChange: (Boolean) -> Unit,
     onMultiPidChange: (Boolean) -> Unit,
+    onRetestMultiPid: () -> Unit,
     onColdStartThresholdChange: (Int) -> Unit,
 ) {
     Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
@@ -541,7 +544,7 @@ private fun SamplingCard(
                     Text("Использовать при возможности", style = MaterialTheme.typography.bodyLarge)
                     Text(
                         text = "Использовать при возможности: до 5 PID в одном запросе. " +
-                            "При старте выполняется до трёх проверок, затем одиночный опрос.",
+                            "После трёх неудач — одиночный опрос. Результат запоминается для последнего адаптера.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -555,6 +558,13 @@ private fun SamplingCard(
                     checked = ui.settings.multiPid,
                     onCheckedChange = onMultiPidChange,
                 )
+            }
+
+            TextButton(
+                onClick = onRetestMultiPid,
+                enabled = ui.settings.multiPid && ui.connection is ConnectionState.Connected && !ui.isBusy,
+            ) {
+                Text("Проверить Multi-PID заново")
             }
 
             var thresholdText by remember(ui.settings.coldStartThresholdC) {

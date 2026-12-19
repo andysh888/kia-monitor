@@ -18,6 +18,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -26,7 +27,11 @@ import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import java.io.File
+import java.io.IOException
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicLong
 
@@ -34,7 +39,7 @@ object ObdController {
 
     private const val MAX_LOG_ENTRIES = 2000
     private const val LOG_PUBLISH_MS = 250L
-    private const val AUTO_RECORD_DURATION_MS = 5 * 60_000L
+    private const val AUTO_RECORD_DURATION_MS = 12 * 60_000L
     private const val LOG_DIR = "logs"
     private const val FILE_PROVIDER_SUFFIX = ".fileprovider"
 
@@ -81,7 +86,41 @@ object ObdController {
     var manualDiagnostics: Boolean = false
 
     private var transport: BluetoothSppTransport? = null
+    @Volatile
     private var client: Elm327Client? = null
+    private val connectionMutex = Mutex()
+    private val attempts = ConnectionAttempts { SystemClock.elapsedRealtime() }
+    private val readyClient: Elm327Client?
+        get() = client?.takeIf { _state.value is ConnectionState.Connected && !it.isChannelLost() }
+
+    internal suspend fun withPollSession(session: ConnectionState.Connected, block: suspend () -> Unit) {
+        connectionMutex.withLock {
+            if (_state.value === session && readyClient != null) block()
+        }
+    }
+
+    suspend fun retestMulti() = connectionMutex.withLock {
+        readyClient?.resetMulti()
+    }
+
+    suspend fun awaitRetry(failure: ConnectionState.Failed): Boolean {
+        val seconds = minOf(30, 2 * failure.attempt)
+        addInfo("Повтор №${failure.attempt + 1} через $seconds с: ${failure.message}")
+        var shown = failure
+        try {
+            for (left in seconds downTo 1) {
+                val next = failure.copy(retrySeconds = left)
+                if (!_state.compareAndSet(shown, next)) return false
+                shown = next
+                delay(1000L)
+            }
+            return _state.value == shown
+        } finally {
+            _state.compareAndSet(shown, failure)
+        }
+    }
+
+    fun atstSummary(): String? = client?.metrics?.summary()
 
     /** Готовит каталог журнала и запускает публикацию накопленных записей в UI. */
     @Synchronized
@@ -105,7 +144,7 @@ object ObdController {
             adaptiveAtst.status.collect { status ->
                 val connected = _state.value is ConnectionState.Connected
                 _adapterInfo.value = _adapterInfo.value.copy(
-                    atstMs = if (connected) status.confirmedMs else null,
+                    atstMs = if (connected) status.appliedMs else null,
                 )
             }
         }
@@ -113,49 +152,98 @@ object ObdController {
 
     /** Подключается к Bluetooth-устройству, создаёт клиент ELM327 и выполняет инициализацию. */
     @SuppressLint("MissingPermission")
-    suspend fun connect(context: Context, device: BluetoothDevice): Result<Unit> {
-        disconnect()
-        _state.value = ConnectionState.Connecting
-        addInfo("Подключение к ${device.address}")
+    suspend fun connect(context: Context, device: BluetoothDevice, automatic: Boolean = false): Result<Unit> =
+        connectionMutex.withLock {
+            val connected = _state.value as? ConnectionState.Connected
+            if (connected != null && (automatic || connected.address == device.address)) {
+                return@withLock Result.success(Unit)
+            }
+            if (automatic && ConnectionPolicy.reconnectNotBefore > System.currentTimeMillis()) {
+                return@withLock Result.failure(IOException("Автоподключение отложено"))
+            }
+            try {
+                connectLocked(context, device, automatic)
+            } catch (cancelled: CancellationException) {
+                withContext(NonCancellable) { disconnectLocked() }
+                throw cancelled
+            }
+        }
+
+    @SuppressLint("MissingPermission")
+    private suspend fun connectLocked(context: Context, device: BluetoothDevice, automatic: Boolean): Result<Unit> {
+        val previous = (_state.value as? ConnectionState.Failed)?.message
+        if (transport != null) disconnectLocked()
+        val progress = ConnectionState.Connecting("Подключение Bluetooth", attempts.begin(), previous)
+        _state.value = progress
+        val source = if (automatic) "авто" else "вручную"
+        addInfo("Подключение к ${device.address}, $source, попытка №${progress.attempt}")
 
         val adapter = context.getSystemService(BluetoothManager::class.java)?.adapter
             ?: return fail("Bluetooth недоступен")
 
         val candidate = BluetoothSppTransport(adapter)
+        transport = candidate
         val result = candidate.connect(device)
         if (result.isFailure) {
+            transport = null
             val message = result.exceptionOrNull()?.message ?: "Не удалось подключиться"
-            _state.value = ConnectionState.Failed(message)
-            addError(message)
-            return result
+            return fail(message)
         }
 
-        transport = candidate
+        val prefs = context.applicationContext.getSharedPreferences("multi_pid", Context.MODE_PRIVATE)
+        val multi = MultiPidState.attach(device.address, prefs.getString("last_adapter", null), ::addInfo) {
+            prefs.edit().putString("last_adapter", it).apply()
+        }
+        addInfo("Multi-PID при подключении: 01=${multi.mode01} 21=${multi.mode21} 22=${multi.mode22}")
         client = Elm327Client(
             transport = candidate,
             onLog = { event -> logEvent(event) },
             adaptiveAtst = adaptiveAtst,
+            onTransportLost = {
+                scope.launch {
+                    connectionMutex.withLock {
+                        if (transport === candidate) {
+                            disconnectLocked(client?.channelLossReason ?: "Потеря связи с ELM327")
+                        }
+                    }
+                }
+            },
         )
 
         val name = runCatching { device.name }.getOrNull().orEmpty().ifBlank { "ELM327" }
 
-        initialize()
-
-        _state.value = ConnectionState.Connected(name, device.address)
-        addInfo("Соединение установлено")
-
-        return Result.success(Unit)
+        return initializeLocked(progress, ConnectionState.Connected(name, device.address)).map { Unit }
     }
 
     /** Повторно инициализирует ELM327 и обновляет информацию об адаптере. */
-    suspend fun initialize(): Result<AdapterInfo> {
-        val current = client ?: return Result.failure(IllegalStateException("Нет подключения"))
-        addInfo("Инициализация ELM327")
+    suspend fun initialize(): Result<AdapterInfo> = connectionMutex.withLock {
+        val connected = _state.value as? ConnectionState.Connected
+            ?: return@withLock Result.failure(IllegalStateException("Нет подключения"))
+        try {
+            initializeLocked(ConnectionState.Connecting("Инициализация ELM327", 1), connected)
+        } catch (cancelled: CancellationException) {
+            withContext(NonCancellable) { disconnectLocked() }
+            throw cancelled
+        }
+    }
 
-        return catchingCancellation { current.initialize() }
+    private suspend fun initializeLocked(
+        progress: ConnectionState.Connecting,
+        connected: ConnectionState.Connected,
+    ): Result<AdapterInfo> {
+        val current = client ?: return Result.failure(IllegalStateException("Нет подключения"))
+        _state.value = progress.copy(stage = "Инициализация ELM327")
+        addInfo("Инициализация ELM327, connection=${current.connectionId}")
+
+        return catchingCancellation {
+            val info = current.initialize()
+            if (current.isChannelLost()) throw IOException(current.channelLossReason)
+            _state.value = progress.copy(stage = "Проверка связи с ECM")
+            current.verifyEcm(info)
+        }
             .onSuccess { info ->
                 _adapterInfo.value = info.copy(
-                    atstMs = adaptiveAtst.status.value.confirmedMs,
+                    atstMs = adaptiveAtst.status.value.appliedMs,
                 )
                 addInfo(
                     if (info.firmware.isBlank()) {
@@ -167,20 +255,32 @@ object ObdController {
                 if (_recording.value) {
                     recorder?.appendComment("# adapter=${info.firmware} | protocol=${info.protocol}")
                 }
+                attempts.ready()
+                _state.value = connected.copy(session = current.connectionId)
+                addInfo("Соединение установлено, ECM готов, connection=${current.connectionId}")
             }
             .onFailure { error ->
-                addError("Инициализация: ${error.message ?: error.javaClass.simpleName}")
+                disconnectLocked(current.channelLossReason ?: error.message ?: "Ошибка инициализации ELM327")
             }
     }
 
     /** Закрывает транспорт, сбрасывает состояние соединения и информацию об адаптере. */
-    suspend fun disconnect() {
+    suspend fun disconnect(reason: String? = null) = connectionMutex.withLock { disconnectLocked(reason) }
+
+    private suspend fun disconnectLocked(reason: String? = null) {
+        if (reason == null) {
+            attempts.reset()
+            _state.value = ConnectionState.Disconnected
+        } else {
+            _state.value = attempts.failed(reason)
+            addError("Разрыв соединения: $reason")
+        }
+        client?.finishSession()?.let { addInfo("Итог соединения: $it") }
         val wasConnected = transport != null
-        runCatching { transport?.disconnect() }
+        catchingCancellation { transport?.disconnect() }
         transport = null
         client = null
         adaptiveAtst.onDisconnected()
-        _state.value = ConnectionState.Disconnected
         _adapterInfo.value = AdapterInfo()
         if (wasConnected) {
             addInfo("Отключено")
@@ -194,7 +294,7 @@ object ObdController {
 
     /** Читает и декодирует стандартный PID Mode 01, возвращая null при отсутствии данных или соединения. */
     suspend fun readPid(pid: Int): PidReading? {
-        val current = client ?: return null
+        val current = readyClient ?: return null
         val data = catchingCancellation { current.queryMode01(pid) }.getOrNull() ?: return null
         return PidReading(
             pid = pid,
@@ -207,7 +307,7 @@ object ObdController {
 
     /** Возвращает список поддерживаемых адаптером PID и логирует их количество. */
     suspend fun readSupportedPids(): List<Int> {
-        val current = client ?: return emptyList()
+        val current = readyClient ?: return emptyList()
         val pids = catchingCancellation { current.readSupportedPids() }
             .getOrDefault(emptyList())
         addInfo("Поддерживаемые PID: ${pids.size}")
@@ -215,22 +315,27 @@ object ObdController {
     }
 
     /** Читает Mode 21/22 по определению PID; null, если нет соединения или ответа. */
-    suspend fun readMode22(definition: Mode22PidDefinition): Mode22Result? {
-        val current = client ?: return null
-        return catchingCancellation { current.readMode22(definition).getOrNull() }.getOrNull()
+    suspend fun readMode22(
+        definition: Mode22PidDefinition,
+        probe: Boolean = false,
+    ): Mode22Result? {
+        val current = readyClient ?: return null
+        return catchingCancellation {
+            current.readMode22(definition, probe = probe).getOrNull()
+        }.getOrNull()
     }
 
     /** Читает логические запросы одиночным или multi-PID обменом. */
     suspend fun readMulti(requests: List<ObdRequest>): List<ObdResponse> {
         if (requests.isEmpty()) return emptyList()
-        val current = client ?: return requests.map { ObdResponse(it, null) }
-        return catchingCancellation { current.queryMulti(requests) }
-            .getOrDefault(requests.map { ObdResponse(it, null) })
+        val current = readyClient ?: return requests.map { ObdResponse(it, null) }
+        val result = catchingCancellation { current.queryMulti(requests) }.getOrNull()
+        return result?.takeIf { current === readyClient } ?: requests.map { ObdResponse(it, null) }
     }
 
     /** Отправляет произвольный hex-запрос Mode 21/22 и возвращает разобранный результат. */
     suspend fun probeRequest(input: String): Result<Mode22Result> {
-        val current = client ?: return Result.failure(IllegalStateException("Нет подключения"))
+        val current = readyClient ?: return Result.failure(IllegalStateException("Нет подключения"))
         manualDiagnostics = true
         return try {
             current.probeRequest(input)
@@ -241,7 +346,7 @@ object ObdController {
 
     /** Отправляет произвольную строковую команду адаптеру и возвращает его ответ. */
     suspend fun sendRaw(command: String): Result<String> {
-        val current = client ?: return Result.failure(IllegalStateException("Нет подключения"))
+        val current = readyClient ?: return Result.failure(IllegalStateException("Нет подключения"))
         manualDiagnostics = true
         return try {
             current.sendRaw(command)
@@ -527,7 +632,7 @@ object ObdController {
 
     /** Переводит состояние в Failed, пишет ошибку в журнал и возвращает failure. */
     private fun fail(message: String): Result<Unit> {
-        _state.value = ConnectionState.Failed(message)
+        _state.value = attempts.failed(message)
         addError(message)
         return Result.failure(IllegalStateException(message))
     }

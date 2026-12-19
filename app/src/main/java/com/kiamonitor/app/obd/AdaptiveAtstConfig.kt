@@ -14,7 +14,7 @@ data class AtstStep(
 /** Единая конфигурация экспериментального адаптивного ATST. */
 object AdaptiveAtstConfig {
 
-    const val ENABLED = true
+    const val ENABLED = false
 
     val STEPS: List<AtstStep> = listOf(
         AtstStep(0, "32", 200),
@@ -51,4 +51,8 @@ object AdaptiveAtstConfig {
     const val MULTI01_MIN_TRIAL = 3
 
     const val OTHER_MIN_TRIAL = 1
+
+    const val SAFETY_RESUME_COOLDOWN_MS = 30_000L
+
+    const val MAX_SAFETY_RESUMES = 2
 }

@@ -21,8 +21,6 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import java.util.Locale
 
 object MonitorEngine {
@@ -34,6 +32,7 @@ object MonitorEngine {
     private const val DEFAULT_REFERENCE_KM = 300.0
     private const val MAX_REMAINING_S = 3600L
     private const val ECONOMY_CONFIRM_DELAY_MS = 1_000L
+    private const val EGT_FRESH_MS = 6_000L
 
     private val cumulativeKeys = setOf(
         "odometer",
@@ -45,7 +44,7 @@ object MonitorEngine {
     )
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val refreshMutex = Mutex()
+    @Volatile
     private var job: Job? = null
 
     private var regenActive = false
@@ -84,12 +83,14 @@ object MonitorEngine {
     private var latestBatterySoh: Double? = null
     private var latestSpeedKmh: Double? = null
     private var latestEngineRunTimeS: Double? = null
+    private var lastEgtSuccessAtMs: Long? = null
     private var missedRegenChecked = false
 
     val isRunning: Boolean
         get() = job?.isActive == true
 
     /** Запускает фоновый цикл опроса, если он ещё не активен. */
+    @Synchronized
     fun start() {
         if (job?.isActive == true) return
 
@@ -100,24 +101,28 @@ object MonitorEngine {
             var nextPollAt = SystemClock.elapsedRealtime()
             var nextSaveAt = nextPollAt + SAVE_INTERVAL_MS
             var lastMode: PollMode? = null
+            var session: ConnectionState.Connected? = null
 
             try {
                 while (isActive) {
-                    if (ObdController.state.value !is ConnectionState.Connected) {
+                    val connected = ObdController.state.value as? ConnectionState.Connected
+                    if (connected == null) {
                         delay(500L)
                         continue
                     }
 
                     val settings = SettingsRepository.settings.value
                     GearSelector.byteIndex = settings.gearByteIndex
-                    ObdController.adaptiveAtst.updateSafetyContext(
-                        regenActive = regenActive,
-                        regenSuspected = !regenActive && (latestEgt2 ?: 0.0) > 450.0,
-                        approachOrStop = latestSpeedKmh?.let { it <= 25.0 } ?: true,
-                        manualDiagnostics = ObdController.manualDiagnostics,
-                        reconnecting = ObdController.state.value is ConnectionState.Connecting,
-                    )
+                    updateAdaptiveSafety()
                     val now = SystemClock.elapsedRealtime()
+                    val firstBlock = session !== connected
+                    if (firstBlock) {
+                        session = connected
+                        PollScheduler.reset()
+                        tcmDefinition = null
+                        lastMode = null
+                        nextPollAt = now
+                    }
 
                     when {
                         now >= nextPollAt -> {
@@ -133,12 +138,22 @@ object MonitorEngine {
                                     MultiPidState.canAttempt(0x22)
                                 )
                             val singleRequests = mode == PollMode.REGEN || !multiAvailable
-                            val block = PollScheduler.nextBlock(mode, singleRequests)
-                            pollBlock(block, mode, settings)
-                            publishRegenState()
+                            val block = if (firstBlock && singleRequests) {
+                                PollBlock(listOf(PollRegistry.egt))
+                            } else {
+                                PollScheduler.nextBlock(mode, singleRequests)
+                            }
+                            ObdController.withPollSession(connected) {
+                                pollBlock(block, mode, settings)
+                                publishRegenState()
+                            }
                             val finishedAt = SystemClock.elapsedRealtime()
                             val nextMode = currentMode(SettingsRepository.settings.value)
-                            val interval = PollScheduler.intervalAfter(block, nextMode)
+                            val interval = if (firstBlock && singleRequests) {
+                                0L
+                            } else {
+                                PollScheduler.intervalAfter(block, nextMode)
+                            }
                             nextPollAt = finishedAt + interval
                             if (interval > 0L) {
                                 ObdController.addPause(interval, nextMode)
@@ -160,6 +175,7 @@ object MonitorEngine {
     }
 
     /** Останавливает цикл опроса, сбрасывает флаг live и оценщик ETA. */
+    @Synchronized
     fun stop() {
         job?.cancel()
         job = null
@@ -169,9 +185,9 @@ object MonitorEngine {
 
     /** Один разовый опрос основных PID и Mode 22 с публикацией снимка (для ручного обновления). */
     suspend fun refreshOnce() {
-        if (ObdController.state.value !is ConnectionState.Connected) return
+        val connected = ObdController.state.value as? ConnectionState.Connected ?: return
 
-        refreshMutex.withLock {
+        ObdController.withPollSession(connected) {
             GearSelector.byteIndex = SettingsRepository.settings.value.gearByteIndex
             val values = mutableListOf<Mode22Value>()
             val definitions = listOf(
@@ -180,10 +196,17 @@ object MonitorEngine {
                 Mode22Registry.sootMass,
                 Mode22Registry.engineOil,
                 Mode22Registry.batterySensor,
-            ) + Mode22Registry.tcmCandidates
+            )
 
             for (definition in definitions) {
                 ObdController.readMode22(definition)?.values?.let { values += it }
+            }
+            for (candidate in Mode22Registry.tcmCandidates) {
+                val result = ObdController.readMode22(candidate, probe = true) ?: continue
+                if (result.supported) {
+                    values += result.values
+                    break
+                }
             }
 
             val readings = mutableMapOf<Int, PidReading>()
@@ -200,10 +223,14 @@ object MonitorEngine {
 
             updateLatest(values)
             MonitorRepository.mergeMode22(values)
+            if (values.any { it.key == "egt2" && it.value != null }) {
+                lastEgtSuccessAtMs = System.currentTimeMillis()
+            }
             if (readings.isNotEmpty()) {
                 MonitorRepository.update { it.copy(readings = it.readings + readings) }
             }
             publishRegenState()
+            updateAdaptiveSafety()
         }
     }
 
@@ -249,7 +276,7 @@ object MonitorEngine {
         applyResponses(responses, remaining)
         applyOilFallback(remaining)
 
-        if (remaining.parameters.any { it.id == PollRegistry.egt.id }) {
+        if (responses.any { it.request.pid == 0xED03 && it.data != null }) {
             afterEgtPoll(System.currentTimeMillis(), mode)
         } else if (remaining.parameters.any { it.id == PollRegistry.coolant.id }) {
             handleColdStart()
@@ -307,13 +334,31 @@ object MonitorEngine {
             }
         }
 
+    /** Передаёт контроллеру ATST актуальный контекст безопасности. */
+    private fun updateAdaptiveSafety() {
+        val now = System.currentTimeMillis()
+        val egtFresh = lastEgtSuccessAtMs?.let { now - it <= EGT_FRESH_MS } == true
+        val egt = latestEgt2
+        val regenSuspected = egtFresh && egt != null && egt > 450.0
+        val normalReliable = egtFresh && !regenActive && egt != null && egt <= 450.0
+        val approachOrStop = latestSpeedKmh?.let { it <= 25.0 } ?: true
+        ObdController.adaptiveAtst.updateSafetyContext(
+            regenActive = regenActive,
+            regenSuspected = regenSuspected,
+            approachOrStop = approachOrStop,
+            manualDiagnostics = ObdController.manualDiagnostics,
+            reconnecting = ObdController.state.value is ConnectionState.Connecting,
+            normalReliable = normalReliable,
+        )
+    }
+
     /** Возвращает рабочий вариант PID TCM, запоминая его на сессию. */
     private suspend fun resolveDefinition(parameter: PollParameter): Mode22PidDefinition? {
         if (parameter.mode22Candidates.size == 1) return parameter.mode22Candidates.first()
 
         tcmDefinition?.let { return it }
         for (candidate in parameter.mode22Candidates) {
-            val result = ObdController.readMode22(candidate) ?: continue
+            val result = ObdController.readMode22(candidate, probe = true) ?: continue
             if (result.supported) {
                 tcmDefinition = candidate
                 applyValues(result.values)
@@ -331,6 +376,9 @@ object MonitorEngine {
         if (values.isNotEmpty()) {
             updateLatest(values)
             MonitorRepository.mergeMode22(values)
+            if (values.any { it.key == "egt2" && it.value != null }) {
+                lastEgtSuccessAtMs = System.currentTimeMillis()
+            }
             for (value in values) {
                 val numeric = value.value ?: continue
                 if (value.key in cumulativeKeys) continue
@@ -340,6 +388,7 @@ object MonitorEngine {
         if (readings.isNotEmpty()) {
             MonitorRepository.update { it.copy(readings = it.readings + readings) }
         }
+        updateAdaptiveSafety()
     }
 
     /** Если ED02 вернул недостоверное значение, читает стандартный PID 0x5C. */
@@ -694,6 +743,7 @@ object MonitorEngine {
         )
         averages.values.forEach { it.reset() }
         ObdController.addInfo("save sample")
+        ObdController.atstSummary()?.let { ObdController.addInfo(it) }
     }
 
     private fun averaged(key: String, fallback: Double?): Double? =
@@ -793,6 +843,7 @@ object MonitorEngine {
         latestBatterySoh = null
         latestSpeedKmh = null
         latestEngineRunTimeS = null
+        lastEgtSuccessAtMs = null
 
         averages.values.forEach { it.reset() }
         averages.clear()

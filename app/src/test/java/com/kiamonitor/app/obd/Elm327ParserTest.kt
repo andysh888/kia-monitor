@@ -113,4 +113,42 @@ class Elm327ParserTest {
         val payload = Elm327Parser.parseMode01Payload(raw, 0x0D)
         assertArrayEquals(byteArrayOf(0x32), payload)
     }
+
+    @Test
+    fun rejectsIncompleteMultiFrame() {
+        val raw = "7E8 10 0B 41 78 0F 00 64 00"
+
+        val frames = Elm327Parser.parseMessagePayloads(raw)
+
+        assertTrue(frames.isEmpty())
+    }
+
+    @Test
+    fun rejectsWrongConsecutiveFrameSequence() {
+        val raw = """
+            7E8 10 0B 41 78 0F 00 64 00
+            7E8 22 64 00 64 00 00 00 00
+        """.trimIndent()
+
+        val frames = Elm327Parser.parseMessagePayloads(raw)
+
+        assertTrue(frames.isEmpty())
+    }
+
+    @Test
+    fun ignoresOrphanConsecutiveFrame() {
+        val frames = Elm327Parser.parseMessagePayloads("7E8 21 64 00 64 00 00 00 00")
+
+        assertTrue(frames.isEmpty())
+    }
+
+    @Test
+    fun detectsNegativeResponseCode() {
+        val code = Elm327Parser.negativeResponseCode(
+            raw = "7E9 03 7F 22 11",
+            service = 0x22,
+        )
+
+        assertEquals(0x11, code)
+    }
 }

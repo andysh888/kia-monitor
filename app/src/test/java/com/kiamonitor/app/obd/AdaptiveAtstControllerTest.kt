@@ -13,6 +13,7 @@ class AdaptiveAtstControllerTest {
     private var multiStatus = MultiPidStatus()
 
     private fun controller(): AdaptiveAtstController = AdaptiveAtstController(
+        enabled = true,
         clockMs = { now },
         multiEnabled = { multiEnabled },
         multiStatus = { multiStatus },
@@ -79,6 +80,30 @@ class AdaptiveAtstControllerTest {
                 AdaptiveAtstConfig.OTHER_MIN_TRIAL,
         ) {
             controller.onTransaction(success(AtstTransactionKind.OTHER, "22:ED94"))
+        }
+    }
+
+    @Test
+    fun criticalFailureAtEveryTrialReturnsTo200AndRetriesOnlyOnce() {
+        repeat(4) { depth ->
+            val controller = connectedController()
+            pumpBaseline(controller)
+            repeat(depth) {
+                controller.onAtstCommandResult(controller.takePendingStep()!!, true)
+                pumpTrialCoverage(controller)
+            }
+            val trial = controller.takePendingStep()!!
+            controller.onAtstCommandResult(trial, true)
+            val failure = failure("22:ED03", AtstTransactionKind.ED03, critical = true)
+            controller.onTransaction(failure)
+            val restore = controller.takePendingStep()!!
+            assertEquals(200, restore.nominalMs)
+            assertEquals(trial.nominalMs, controller.appliedMs())
+            controller.onAtstCommandResult(restore, true)
+            assertTrue(controller.consumeCriticalRetry(failure.key))
+            controller.onTransaction(failure)
+            assertFalse(controller.consumeCriticalRetry(failure.key))
+            assertNull(controller.takePendingStep())
         }
     }
 
@@ -191,7 +216,7 @@ class AdaptiveAtstControllerTest {
         )
 
         assertEquals(AtstState.SUSPENDED, controller.status.value.state)
-        assertTrue(controller.consumeCriticalRetry())
+        assertTrue(controller.consumeCriticalRetry("22:ED03"))
         assertEquals("32", controller.takePendingStep()?.code)
     }
 
@@ -246,6 +271,7 @@ class AdaptiveAtstControllerTest {
             approachOrStop = false,
             manualDiagnostics = false,
             reconnecting = false,
+            normalReliable = false,
         )
 
         assertEquals(AtstState.SUSPENDED, controller.status.value.state)
@@ -261,5 +287,220 @@ class AdaptiveAtstControllerTest {
         assertEquals(AtstState.DISABLED, controller.status.value.state)
         assertNull(controller.status.value.confirmedMs)
         assertNull(controller.takePendingStep())
+    }
+
+    @Test
+    fun trialCountsOnlyAfterAtstOk() {
+        val controller = connectedController()
+        pumpBaseline(controller)
+        val step = controller.takePendingStep()!!
+
+        repeat(AdaptiveAtstConfig.TRIAL_SUCCESS) {
+            controller.onTransaction(success())
+        }
+
+        assertEquals(AtstState.TRIAL, controller.status.value.state)
+        assertEquals(0, controller.status.value.trialSuccess)
+        assertEquals(200, controller.status.value.appliedMs)
+
+        controller.onAtstCommandResult(step, true)
+        assertEquals(160, controller.status.value.appliedMs)
+    }
+
+    @Test
+    fun failedAtstCommandClearsAppliedUntilRestore() {
+        val controller = connectedController()
+        pumpBaseline(controller)
+        val step = controller.takePendingStep()!!
+
+        controller.onAtstCommandResult(step, false)
+
+        assertEquals(AtstState.SUSPENDED, controller.status.value.state)
+        assertNull(controller.status.value.appliedMs)
+        assertEquals(200, controller.status.value.confirmedMs)
+        val restore = controller.takePendingStep()!!
+        assertEquals("32", restore.code)
+
+        controller.onAtstCommandResult(restore, true)
+        assertEquals(200, controller.status.value.appliedMs)
+    }
+
+    @Test
+    fun sameRequestErrorsDoNotResetAfterSuccess() {
+        val controller = connectedController()
+        pumpBaseline(controller)
+        val step = controller.takePendingStep()!!
+        controller.onAtstCommandResult(step, true)
+
+        controller.onTransaction(success(AtstTransactionKind.ED03, "22:ED03"))
+        controller.onTransaction(failure("22:ED03", AtstTransactionKind.ED03))
+        controller.onTransaction(success(AtstTransactionKind.ED03, "22:ED03"))
+        controller.onTransaction(failure("22:ED03", AtstTransactionKind.ED03))
+
+        assertEquals(AtstState.SUSPENDED, controller.status.value.state)
+        assertEquals(200, controller.status.value.confirmedMs)
+    }
+
+    @Test
+    fun suspendedContinuesHealthMonitoringAndCriticalRollback() {
+        val controller = connectedController()
+        pumpBaseline(controller)
+        val step = controller.takePendingStep()!!
+        controller.onAtstCommandResult(step, true)
+        pumpTrialCoverage(controller)
+        assertEquals(160, controller.status.value.confirmedMs)
+
+        controller.updateSafetyContext(
+            regenActive = true,
+            regenSuspected = false,
+            approachOrStop = false,
+            manualDiagnostics = false,
+            reconnecting = false,
+            normalReliable = false,
+        )
+        assertEquals(AtstState.SUSPENDED, controller.status.value.state)
+
+        controller.onTransaction(
+            failure("22:ED03", AtstTransactionKind.ED03, critical = true),
+        )
+
+        assertEquals(AtstState.SUSPENDED, controller.status.value.state)
+        assertEquals(200, controller.status.value.confirmedMs)
+        assertTrue(controller.consumeCriticalRetry("22:ED03"))
+    }
+
+    @Test
+    fun safetyAbortResumesBoundedTimesAfterCooldown() {
+        val controller = connectedController()
+        pumpBaseline(controller)
+        val step = controller.takePendingStep()!!
+        controller.onAtstCommandResult(step, true)
+
+        controller.updateSafetyContext(
+            regenActive = true,
+            regenSuspected = false,
+            approachOrStop = false,
+            manualDiagnostics = false,
+            reconnecting = false,
+            normalReliable = false,
+        )
+        assertEquals(AtstState.SUSPENDED, controller.status.value.state)
+
+        repeat(AdaptiveAtstConfig.MAX_SAFETY_RESUMES) {
+            now += AdaptiveAtstConfig.SAFETY_RESUME_COOLDOWN_MS
+            controller.updateSafetyContext(
+                regenActive = false,
+                regenSuspected = false,
+                approachOrStop = false,
+                manualDiagnostics = false,
+                reconnecting = false,
+                normalReliable = true,
+            )
+            assertEquals(AtstState.TRIAL, controller.status.value.state)
+            controller.updateSafetyContext(
+                regenActive = true,
+                regenSuspected = false,
+                approachOrStop = false,
+                manualDiagnostics = false,
+                reconnecting = false,
+                normalReliable = false,
+            )
+            assertEquals(AtstState.SUSPENDED, controller.status.value.state)
+        }
+
+        now += AdaptiveAtstConfig.SAFETY_RESUME_COOLDOWN_MS
+        controller.updateSafetyContext(
+            regenActive = false,
+            regenSuspected = false,
+            approachOrStop = false,
+            manualDiagnostics = false,
+            reconnecting = false,
+            normalReliable = true,
+        )
+        assertEquals(AtstState.SUSPENDED, controller.status.value.state)
+    }
+
+    @Test
+    fun finalStep80BecomesStable() {
+        val controller = connectedController()
+        pumpBaseline(controller)
+
+        val expectedSteps = listOf(160, 128, 100, 80)
+        for (expected in expectedSteps) {
+            val step = controller.takePendingStep()!!
+            controller.onAtstCommandResult(step, true)
+            pumpTrialCoverage(controller)
+            assertEquals(expected, controller.status.value.confirmedMs)
+        }
+
+        assertEquals(AtstState.STABLE, controller.status.value.state)
+        assertEquals(80, controller.status.value.confirmedMs)
+        assertNull(controller.takePendingStep())
+    }
+
+    @Test
+    fun multiSettingChangeRechecksAtConfirmedStep() {
+        val controller = connectedController()
+        pumpBaseline(controller)
+        val step = controller.takePendingStep()!!
+        controller.onAtstCommandResult(step, true)
+        pumpTrialCoverage(controller)
+        assertEquals(160, controller.status.value.confirmedMs)
+
+        multiEnabled = true
+        controller.onTransaction(success())
+
+        assertEquals(AtstState.BASELINE, controller.status.value.state)
+        assertEquals("28", controller.takePendingStep()?.code)
+
+        repeat(AdaptiveAtstConfig.BASELINE_SUCCESS) {
+            controller.onTransaction(success())
+        }
+
+        assertEquals(AtstState.TRIAL, controller.status.value.state)
+        assertEquals("28", controller.takePendingStep()?.code)
+        assertEquals(160, controller.status.value.confirmedMs)
+    }
+
+    @Test
+    fun coverageRequiresAllBaselineOtherKeys() {
+        val controller = connectedController()
+        val baselineKeys = listOf("22:ED94", "22:ED02", "22:ED27")
+        repeat(AdaptiveAtstConfig.BASELINE_SUCCESS) { index ->
+            val key = baselineKeys[index % baselineKeys.size]
+            controller.onTransaction(success(AtstTransactionKind.OTHER, key))
+        }
+
+        val step = controller.takePendingStep()!!
+        controller.onAtstCommandResult(step, true)
+        repeat(AdaptiveAtstConfig.ED03_MIN_TRIAL) {
+            controller.onTransaction(success(AtstTransactionKind.ED03, "22:ED03"))
+        }
+        repeat(AdaptiveAtstConfig.TCM_MIN_TRIAL) {
+            controller.onTransaction(success(AtstTransactionKind.TCM, "21:01A0", 0x21))
+        }
+        repeat(AdaptiveAtstConfig.EOF1_MIN_TRIAL) {
+            controller.onTransaction(success(AtstTransactionKind.EOF1, "22:E0F1"))
+        }
+        repeat(AdaptiveAtstConfig.MODE01_MIN_TRIAL) {
+            controller.onTransaction(success(AtstTransactionKind.MODE01_SHORT, "01:000D", 0x01))
+        }
+        repeat(
+            AdaptiveAtstConfig.TRIAL_SUCCESS -
+                AdaptiveAtstConfig.ED03_MIN_TRIAL -
+                AdaptiveAtstConfig.TCM_MIN_TRIAL -
+                AdaptiveAtstConfig.EOF1_MIN_TRIAL -
+                AdaptiveAtstConfig.MODE01_MIN_TRIAL,
+        ) {
+            controller.onTransaction(success(AtstTransactionKind.OTHER, "22:ED94"))
+        }
+
+        assertEquals(200, controller.status.value.confirmedMs)
+        assertEquals(AtstState.TRIAL, controller.status.value.state)
+
+        controller.onTransaction(success(AtstTransactionKind.OTHER, "22:ED02"))
+        assertEquals(200, controller.status.value.confirmedMs)
+        controller.onTransaction(success(AtstTransactionKind.OTHER, "22:ED27"))
+        assertEquals(160, controller.status.value.confirmedMs)
     }
 }

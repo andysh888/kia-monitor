@@ -4,6 +4,28 @@
  */
 package com.kiamonitor.app.obd
 
+internal class ConnectionAttempts(private val now: () -> Long) {
+    private var connectedAt: Long? = null
+    private var attempt = 0
+
+    fun begin(): Int = ++attempt
+
+    fun ready() {
+        connectedAt = now()
+    }
+
+    fun failed(reason: String): ConnectionState.Failed {
+        if (connectedAt?.let { now() - it >= 10_000L } == true) attempt = 1
+        connectedAt = null
+        return ConnectionState.Failed(reason, attempt.coerceAtLeast(1))
+    }
+
+    fun reset() {
+        connectedAt = null
+        attempt = 0
+    }
+}
+
 object ConnectionPolicy {
 
     private const val MANUAL_RECONNECT_DELAY_MS = 10 * 60_000L

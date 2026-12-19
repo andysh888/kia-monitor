@@ -290,7 +290,7 @@ fun KiaMonitorApp(viewModel: MainViewModel) {
                 ) {
                     OutlinedButton(
                         onClick = connectOrOpenSettings,
-                        enabled = !ui.isBusy,
+                        enabled = !ui.isBusy && ui.connection !is ConnectionState.Connecting,
                         contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
                     ) {
                         Text(
@@ -346,6 +346,20 @@ fun KiaMonitorApp(viewModel: MainViewModel) {
                 .fillMaxSize()
                 .padding(innerPadding),
         ) {
+            when (val connection = ui.connection) {
+                is ConnectionState.Connecting -> Text(
+                    connection.description,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
+                    style = MaterialTheme.typography.bodySmall,
+                )
+                is ConnectionState.Failed -> Text(
+                    connection.description,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
+                    color = MaterialTheme.colorScheme.error,
+                    style = MaterialTheme.typography.bodySmall,
+                )
+                else -> Unit
+            }
             ScrollableTabRow(selectedTabIndex = pagerState.currentPage, edgePadding = 0.dp) {
                 listOf("Мониторинг", "История (сажа)", "История (прожиги)", "Настройки", "Лог")
                     .forEachIndexed { index, title ->
@@ -394,6 +408,7 @@ fun KiaMonitorApp(viewModel: MainViewModel) {
                     onNoBatterySavingChange = viewModel::setNoBatterySaving,
                     onPowerAwareEconomyChange = viewModel::setPowerAwareEconomy,
                     onMultiPidChange = viewModel::setMultiPid,
+                    onRetestMultiPid = viewModel::retestMultiPid,
                     onColdStartThresholdChange = viewModel::setColdStartThreshold,
                     onAutoStartBackgroundChange = viewModel::setAutoStartBackground,
                     onRequestBluetoothPermissions = {

@@ -17,5 +17,7 @@ keystore.properties
 AGENTS.md
 /.vscode
 log*
+!LogRecorder.kt
+!LogRecorderTest.kt
 .planning
 open*.json

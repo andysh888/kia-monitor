@@ -72,7 +72,7 @@ object CombinedLogFormatter {
         sessionFormatter.format(Instant.ofEpochMilli(timestamp).atZone(zone))
 
     private fun formatResponse(entry: LogEntry): String {
-        val raw = entry.text.replace("\r", "").ifBlank { "—" }
+        val raw = entry.text.replace("\r\n", "\n").replace('\r', '\n').ifBlank { "—" }
         val meta = meta(entry)
         val lines = raw.split('\n')
         return when {
@@ -96,7 +96,8 @@ object CombinedLogFormatter {
     }
 
     private fun csvRaw(text: String): String = text
-        .replace("\r", "")
+        .replace("\r\n", "\n")
+        .replace('\r', '\n')
         .replace("|", "\\|")
         .replace("\n", "|")
 
