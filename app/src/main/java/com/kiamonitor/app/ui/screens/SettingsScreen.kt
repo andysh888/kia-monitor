@@ -332,6 +332,10 @@ private fun AdapterCard(
                     }
                 }
 
+                is ConnectionState.Paused -> {
+                    Text(connection.description, style = MaterialTheme.typography.bodySmall)
+                }
+
                 is ConnectionState.Connecting -> {
                     LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
                     Text(connection.description, style = MaterialTheme.typography.bodySmall)
@@ -386,8 +390,9 @@ private fun ProgramsCard(
         ) {
             Text("Программы-исключения", style = MaterialTheme.typography.titleMedium)
             Text(
-                text = "При открытии выбранной программы мониторинг отключается от ELM, " +
-                    "после её закрытия связь восстанавливается.",
+                text = "При открытии выбранной программы мониторинг освобождает ELM327. " +
+                    "После переключения в другое приложение автоподключение возобновится через 60 секунд. " +
+                    "Кнопка «Подключиться» отменяет ожидание.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )

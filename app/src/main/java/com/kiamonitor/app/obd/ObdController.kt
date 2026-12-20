@@ -85,13 +85,41 @@ object ObdController {
     @Volatile
     var manualDiagnostics: Boolean = false
 
+    @Volatile
     private var transport: BluetoothSppTransport? = null
     @Volatile
     private var client: Elm327Client? = null
     private val connectionMutex = Mutex()
     private val attempts = ConnectionAttempts { SystemClock.elapsedRealtime() }
+    internal val handoff = AdapterHandoff({ SystemClock.elapsedRealtime() }, ::addInfo)
     private val readyClient: Elm327Client?
-        get() = client?.takeIf { _state.value is ConnectionState.Connected && !it.isChannelLost() }
+        get() = client?.takeIf {
+            _state.value is ConnectionState.Connected && !it.isChannelLost() && handoff.pause() == null
+        }
+
+    internal suspend fun applyHandoff() {
+        val active = transport
+        val pause = handoff.pause()
+        if (pause != null) {
+            if (active != null) {
+                addInfo("Освобождение ELM327 для ${pause.app}")
+                active.interruptForHandoff()
+            }
+        } else if (_state.value !is ConnectionState.Paused) {
+            return
+        }
+        connectionMutex.withLock {
+            val current = handoff.pause()
+            if (current != null) {
+                if (transport != null) {
+                    disconnectLocked()
+                }
+                _state.value = current
+            } else if (_state.value is ConnectionState.Paused) {
+                _state.value = ConnectionState.Disconnected
+            }
+        }
+    }
 
     internal suspend fun withPollSession(session: ConnectionState.Connected, block: suspend () -> Unit) {
         connectionMutex.withLock {
@@ -109,6 +137,7 @@ object ObdController {
         var shown = failure
         try {
             for (left in seconds downTo 1) {
+                if (handoff.pause() != null) return false
                 val next = failure.copy(retrySeconds = left)
                 if (!_state.compareAndSet(shown, next)) return false
                 shown = next
@@ -154,6 +183,9 @@ object ObdController {
     @SuppressLint("MissingPermission")
     suspend fun connect(context: Context, device: BluetoothDevice, automatic: Boolean = false): Result<Unit> =
         connectionMutex.withLock {
+            if (!handoff.allow(automatic)) {
+                return@withLock Result.failure(IOException("ELM327 зарезервирован для программы-исключения"))
+            }
             val connected = _state.value as? ConnectionState.Connected
             if (connected != null && (automatic || connected.address == device.address)) {
                 return@withLock Result.success(Unit)
@@ -162,7 +194,10 @@ object ObdController {
                 return@withLock Result.failure(IOException("Автоподключение отложено"))
             }
             try {
-                connectLocked(context, device, automatic)
+                val result = connectLocked(context, device, automatic)
+                if (automatic) handoff.completed(result.isSuccess)
+                handoff.pause()?.let { _state.value = it }
+                result
             } catch (cancelled: CancellationException) {
                 withContext(NonCancellable) { disconnectLocked() }
                 throw cancelled
@@ -183,9 +218,14 @@ object ObdController {
 
         val candidate = BluetoothSppTransport(adapter)
         transport = candidate
+        if (handoff.pause() != null) {
+            transport = null
+            return Result.failure(IOException("Подключение остановлено для программы-исключения"))
+        }
         val result = candidate.connect(device)
         if (result.isFailure) {
             transport = null
+            if (candidate.handedOff) return Result.failure(IOException("ELM327 освобождён для программы-исключения"))
             val message = result.exceptionOrNull()?.message ?: "Не удалось подключиться"
             return fail(message)
         }
@@ -202,7 +242,7 @@ object ObdController {
             onTransportLost = {
                 scope.launch {
                     connectionMutex.withLock {
-                        if (transport === candidate) {
+                        if (transport === candidate && handoff.pause() == null) {
                             disconnectLocked(client?.channelLossReason ?: "Потеря связи с ELM327")
                         }
                     }
@@ -239,7 +279,9 @@ object ObdController {
             val info = current.initialize()
             if (current.isChannelLost()) throw IOException(current.channelLossReason)
             _state.value = progress.copy(stage = "Проверка связи с ECM")
-            current.verifyEcm(info)
+            val verified = current.verifyEcm(info)
+            if (handoff.pause() != null) throw IOException("Подключение прервано для программы-исключения")
+            verified
         }
             .onSuccess { info ->
                 _adapterInfo.value = info.copy(
@@ -268,7 +310,11 @@ object ObdController {
     suspend fun disconnect(reason: String? = null) = connectionMutex.withLock { disconnectLocked(reason) }
 
     private suspend fun disconnectLocked(reason: String? = null) {
-        if (reason == null) {
+        val pause = handoff.pause()
+        if (pause != null) {
+            attempts.reset()
+            _state.value = pause
+        } else if (reason == null) {
             attempts.reset()
             _state.value = ConnectionState.Disconnected
         } else {

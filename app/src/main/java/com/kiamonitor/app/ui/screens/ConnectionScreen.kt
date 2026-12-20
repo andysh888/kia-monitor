@@ -117,6 +117,11 @@ private fun ConnectionStatusCard(
             statusTitle = "Подключено"
         }
 
+        is ConnectionState.Paused -> {
+            statusColor = Warning
+            statusTitle = "Мониторинг приостановлен"
+        }
+
         is ConnectionState.Connecting -> {
             statusColor = Warning
             statusTitle = "Подключение…"
@@ -170,6 +175,10 @@ private fun ConnectionStatusCard(
                             Text("Инициализировать")
                         }
                     }
+                }
+
+                is ConnectionState.Paused -> {
+                    Text(connection.description, style = MaterialTheme.typography.bodySmall)
                 }
 
                 is ConnectionState.Failed -> {

@@ -36,8 +36,6 @@ import com.kiamonitor.app.obd.ObdController
 import com.kiamonitor.app.overlay.OverlayController
 import com.kiamonitor.app.overlay.OverlayPreviewState
 import com.kiamonitor.app.settings.OverlaySettings
-import com.kiamonitor.app.settings.PowerPolicy
-import com.kiamonitor.app.settings.PowerState
 import com.kiamonitor.app.settings.SettingsRepository
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -48,6 +46,8 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlin.math.roundToInt
 
@@ -104,8 +104,13 @@ class MonitorService : Service() {
     @Volatile
     private var wasRegenActive = false
 
-    @Volatile
-    private var excludedAppActive = false
+    private val conflictMutex = Mutex()
+    private var lastForeground: String? = null
+    private var lastEventTime = -1L
+    private var lastScan = 0L
+    private var watchedPackages = emptySet<String>()
+    private var accessMissing = false
+    private val appNames = mutableMapOf<String, String>()
 
     /** Инициализирует зависимости, каналы уведомлений и помечает сервис запущенным. */
     override fun onCreate() {
@@ -160,7 +165,7 @@ class MonitorService : Service() {
         overlayVisibilityJob = null
         conflictJob?.cancel()
         conflictJob = null
-        excludedAppActive = false
+        ObdController.handoff.clear("Сервис остановлен: ожидание адаптера отменено")
         AlertPlayer.stop()
         AlertPlayer.release()
         cancelAlertNotification()
@@ -176,10 +181,10 @@ class MonitorService : Service() {
     /** Запускает движок мониторинга и супервизоры соединения, оповещений, оверлея и конфликтов. */
     private fun startMonitoring() {
         MonitorEngine.start()
+        startConflictWatcher()
         startConnectionSupervisor()
         startAlertMonitor()
         startOverlayVisibilityMonitor()
-        startConflictWatcher()
     }
 
     /** Следит за появлением исключённых приложений на переднем плане и разрывает соединение при конфликте. */
@@ -187,33 +192,34 @@ class MonitorService : Service() {
         if (conflictJob?.isActive == true) return
 
         conflictJob = scope.launch {
-            var lastForeground: String? = null
             while (isActive) {
-                val settings = SettingsRepository.settings.value
-                val excluded = settings.excludedPackages
-
-                if (excluded.isEmpty() || !hasUsageAccess()) {
-                    excludedAppActive = false
-                } else {
-                    val foreground = foregroundPackage(lastForeground)
-                    lastForeground = foreground
-                    val conflict = foreground != null &&
-                        foreground != packageName &&
-                        foreground in excluded
-                    excludedAppActive = conflict
-
-                    if (conflict && ObdController.state.value is ConnectionState.Connected) {
-                        ObdController.disconnectAsync()
-                    }
-                }
-
-                val noBatterySaving = PowerPolicy.noBatterySaving(
-                    settings,
-                    PowerState.plugged.value,
-                )
-                delay(if (noBatterySaving) 1_000L else 20_000L)
+                checkExclusions()
+                delay(1_000L)
             }
         }
+    }
+
+    private suspend fun checkExclusions() = conflictMutex.withLock {
+        val excluded = SettingsRepository.settings.value.excludedPackages - packageName
+        val missing = excluded.isNotEmpty() && !hasUsageAccess()
+        if (missing != accessMissing) {
+            ObdController.addInfo(
+                if (missing) "Программы-исключения: нет доступа к статистике использования"
+                else "Программы-исключения: доступ к статистике больше не блокирует проверку",
+            )
+            accessMissing = missing
+        }
+        if (excluded != watchedPackages || missing) {
+            if (!excluded.containsAll(watchedPackages) || missing) {
+                ObdController.handoff.clear("Настройки программ-исключений изменены")
+            }
+            watchedPackages = excluded
+            lastScan = 0L
+            lastEventTime = -1L
+            lastForeground = null
+        }
+        if (excluded.isNotEmpty() && !missing) scanForeground(excluded)
+        ObdController.applyHandoff()
     }
 
     /** Проверяет, выдан ли приложению доступ к статистике использования. */
@@ -226,12 +232,16 @@ class MonitorService : Service() {
         ) == AppOpsManager.MODE_ALLOWED
     }
 
-    /** Определяет пакет приложения на переднем плане по событиям UsageStats за последний час. */
+    /** Учитываем и краткие переключения между двумя проверками UsageStats. */
     @Suppress("DEPRECATION")
-    private fun foregroundPackage(previous: String?): String? {
-        val usage = getSystemService(UsageStatsManager::class.java) ?: return previous
+    private fun scanForeground(excluded: Set<String>) {
+        val usage = getSystemService(UsageStatsManager::class.java) ?: return
         val now = System.currentTimeMillis()
-        val events = usage.queryEvents(now - 3_600_000L, now)
+        val initial = lastScan == 0L || now < lastScan
+        val from = if (initial) now - 3_600_000L else lastScan - 2_000L
+        val events = runCatching { usage.queryEvents(from, now) }.getOrNull() ?: return
+        if (initial) lastEventTime = -1L
+        val watermark = lastEventTime
         val event = UsageEvents.Event()
         val type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             UsageEvents.Event.ACTIVITY_RESUMED
@@ -239,16 +249,30 @@ class MonitorService : Service() {
             UsageEvents.Event.MOVE_TO_FOREGROUND
         }
 
-        var latestTime = -1L
-        var latest: String? = null
         while (events.hasNextEvent()) {
             events.getNextEvent(event)
-            if (event.eventType == type && event.timeStamp > latestTime) {
-                latestTime = event.timeStamp
-                latest = event.packageName
-            }
+            if (event.eventType != type || event.timeStamp <= watermark || event.timeStamp < lastEventTime) continue
+            lastEventTime = event.timeStamp
+            lastForeground = event.packageName
+            if (!initial) updateForeground(excluded)
         }
-        return latest ?: previous
+        lastScan = now
+        if (initial) updateForeground(excluded)
+    }
+
+    @Suppress("DEPRECATION")
+    private fun updateForeground(excluded: Set<String>) {
+        val foreground = lastForeground ?: return
+        if (foreground in excluded) {
+            val label = appNames.getOrPut(foreground) {
+                runCatching {
+                    packageManager.getApplicationInfo(foreground, 0).loadLabel(packageManager).toString()
+                }.getOrDefault(foreground)
+            }
+            ObdController.handoff.entered(label)
+        } else {
+            ObdController.handoff.left()
+        }
     }
 
     /** Показывает или скрывает оверлей с учётом настроек, авто-показа прожига и временного превью. */
@@ -434,7 +458,7 @@ class MonitorService : Service() {
             var connectedSince = 0L
             var activeSession: ConnectionState.Connected? = null
             while (isActive) {
-                if (excludedAppActive) {
+                if (ObdController.handoff.pause() != null) {
                     connectedSince = 0L
                     delay(1_000L)
                     continue
@@ -480,7 +504,8 @@ class MonitorService : Service() {
                 val device = runCatching { adapter?.getRemoteDevice(address) }.getOrNull()
                 if (device != null) {
                     if (state is ConnectionState.Failed && !ObdController.awaitRetry(state)) continue
-                    if (excludedAppActive || SettingsRepository.deviceAddress != address) continue
+                    checkExclusions()
+                    if (ObdController.handoff.pause() != null || SettingsRepository.deviceAddress != address) continue
                     val result = ObdController.connect(applicationContext, device, automatic = true)
                     if (result.isSuccess) {
                         MonitorEngine.start()

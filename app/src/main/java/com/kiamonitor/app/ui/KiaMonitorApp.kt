@@ -347,6 +347,12 @@ fun KiaMonitorApp(viewModel: MainViewModel) {
                 .padding(innerPadding),
         ) {
             when (val connection = ui.connection) {
+                is ConnectionState.Paused -> Text(
+                    connection.description,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
+                    color = MaterialTheme.colorScheme.primary,
+                    style = MaterialTheme.typography.bodySmall,
+                )
                 is ConnectionState.Connecting -> Text(
                     connection.description,
                     modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),

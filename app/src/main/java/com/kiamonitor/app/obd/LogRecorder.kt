@@ -8,11 +8,12 @@ package com.kiamonitor.app.obd
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withTimeoutOrNull
 import java.io.BufferedWriter
 import java.io.File
 import java.time.LocalDateTime
@@ -55,6 +56,7 @@ class LogRecorder(
         ) : Command
 
         data class Stop(val ack: CompletableDeferred<Unit>) : Command
+        data object Flush : Command
 
         data class Entry(val entry: LogEntry) : Command
 
@@ -68,7 +70,7 @@ class LogRecorder(
     private var sessionId: String? = null
     private var partIndex = 0
     private var written = 0L
-    private var lastFlushAt = 0L
+    private var flushJob: Job? = null
     private var failed = false
 
     /** Идентификатор активной сессии записи или null, если запись выключена. */
@@ -145,23 +147,15 @@ class LogRecorder(
     }
 
     private suspend fun runWriter() {
-        while (scope.isActive) {
-            val command = withTimeoutOrNull(FLUSH_INTERVAL_MS) { commands.receive() }
-            if (command != null) {
-                handle(command)
-                while (true) {
-                    val next = commands.tryReceive().getOrNull() ?: break
-                    handle(next)
-                }
-            }
-            if (System.currentTimeMillis() - lastFlushAt >= FLUSH_INTERVAL_MS) flush()
-        }
+        for (command in commands) handle(command)
     }
 
     private fun handle(command: Command) {
         when (command) {
+            Command.Flush -> flush()
             is Command.Start -> command.ack.complete(openSession(command))
             is Command.Stop -> {
+                flushJob?.cancel()
                 flush()
                 closePart()
                 sessionId = null
@@ -175,6 +169,7 @@ class LogRecorder(
     }
 
     private fun openSession(command: Command.Start): Result<String> {
+        flushJob?.cancel()
         closePart()
         sessionId = null
         failed = false
@@ -202,7 +197,12 @@ class LogRecorder(
             sessionId = id
             partIndex = 1
             written = first.length()
-            lastFlushAt = System.currentTimeMillis()
+            flushJob = scope.launch {
+                while (isActive) {
+                    delay(FLUSH_INTERVAL_MS)
+                    commands.send(Command.Flush)
+                }
+            }
             activeSessionId = id
             pruneSessions(MAX_SESSIONS)
             id
@@ -230,7 +230,6 @@ class LogRecorder(
             writer = output
             partIndex = nextIndex
             written = next.length()
-            lastFlushAt = System.currentTimeMillis()
             true
         }.getOrElse {
             failure(it)
@@ -241,7 +240,6 @@ class LogRecorder(
     private fun flush() {
         val output = writer ?: return
         runCatching { output.flush() }.onFailure { failure(it) }
-        lastFlushAt = System.currentTimeMillis()
     }
 
     private fun closePart() {
@@ -253,6 +251,7 @@ class LogRecorder(
     }
 
     private fun failure(cause: Throwable) {
+        flushJob?.cancel()
         if (failed) return
         failed = true
         closePart()

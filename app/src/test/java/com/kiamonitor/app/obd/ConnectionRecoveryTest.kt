@@ -1,12 +1,15 @@
 package com.kiamonitor.app.obd
 
 import android.bluetooth.BluetoothDevice
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.IOException
 import java.util.concurrent.LinkedBlockingQueue
 
 class ConnectionRecoveryTest {
@@ -15,6 +18,8 @@ class ConnectionRecoveryTest {
     ) : ObdTransport {
         val commands = mutableListOf<String>()
         var late = ""
+        override var handedOff = false
+        override var readFailure: Throwable? = null
 
         override val isConnected = true
         override suspend fun connect(device: BluetoothDevice) = Result.success(Unit)
@@ -32,6 +37,50 @@ class ConnectionRecoveryTest {
             commands += command
             return handler(command)
         }
+    }
+
+    @Test
+    fun searchingWithoutImmediatePromptGetsExtraTimeBeforeHeaderSelection() = runBlocking {
+        val transport = Replay {
+            if (it == "ATCAF1") late = "SEARCHING...\r"
+            TransportResult.Prompt("OK")
+        }
+        val sender = launch {
+            delay(550L)
+            transport.late += ">"
+        }
+        val client = Elm327Client(transport)
+        client.initialize()
+        sender.join()
+        assertFalse(client.isChannelLost())
+        assertTrue("ATSH 7E0" in transport.commands)
+    }
+
+    @Test
+    fun intentionalHandoffDuringPidDoesNotTriggerFailedReconnect() = runBlocking {
+        val transport = Replay {
+            if (it == "010D") {
+                handedOff = true
+                TransportResult.Eof("")
+            } else TransportResult.Prompt("OK")
+        }
+        var lost = 0
+        val client = Elm327Client(transport, onTransportLost = { lost++ })
+        assertNull(client.queryMode01(0x0D))
+        assertNull(client.queryMode01(0x05))
+        assertEquals(0, lost)
+        assertFalse(client.metrics.summary().contains("LOST_PROMPT"))
+        assertEquals("010D", transport.commands.last())
+    }
+
+    @Test
+    fun readerExceptionBeforeNextTxPreservesCause() = runBlocking {
+        val transport = Replay { TransportResult.Prompt("OK") }
+        val client = Elm327Client(transport)
+        transport.readFailure = IOException("read ret: -1")
+        assertNull(client.queryMode01(0x0D))
+        assertTrue(client.channelLossReason.orEmpty().contains("IOException: read ret: -1"))
+        assertTrue(transport.commands.isEmpty())
     }
 
     @Test

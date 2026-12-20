@@ -39,6 +39,8 @@ sealed interface TransportResult {
 
 interface ObdTransport {
     val isConnected: Boolean
+    val readFailure: Throwable? get() = null
+    val handedOff: Boolean get() = false
 
     fun hasPendingInput(): Boolean = false
     fun pendingPreview(): String = ""
@@ -94,6 +96,21 @@ class BluetoothSppTransport(
     private var socket: BluetoothSocket? = null
 
     @Volatile
+    override var handedOff = false
+        private set
+
+    @Volatile
+    override var readFailure: Throwable? = null
+        private set
+
+    internal fun interruptForHandoff() {
+        handedOff = true
+        isConnected = false
+        incoming.offer(EOF)
+        runCatching { socket?.close() }
+    }
+
+    @Volatile
     override var isConnected: Boolean = false
         private set
 
@@ -121,6 +138,7 @@ class BluetoothSppTransport(
     @SuppressLint("MissingPermission")
     override suspend fun connect(device: BluetoothDevice): Result<Unit> = withContext(Dispatchers.IO) {
         disconnect()
+        readFailure = null
 
         runCatching { adapter.cancelDiscovery() }
 
@@ -132,11 +150,14 @@ class BluetoothSppTransport(
 
         var lastError: Exception? = null
         for (attempt in attempts) {
+            if (handedOff) break
             var candidate: BluetoothSocket? = null
             try {
                 candidate = attempt()
-                connectWithTimeout(candidate, 15000L)
                 socket = candidate
+                if (handedOff) throw IOException("ELM327 освобождён для программы-исключения")
+                connectWithTimeout(candidate, 15000L)
+                if (handedOff) throw IOException("ELM327 освобождён для программы-исключения")
                 isConnected = true
                 incoming.clear()
                 channelSynced = true
@@ -148,6 +169,7 @@ class BluetoothSppTransport(
             } catch (error: Exception) {
                 lastError = error
                 runCatching { candidate?.close() }
+                socket = null
             }
         }
 
@@ -171,9 +193,9 @@ class BluetoothSppTransport(
                 "",
             )
         }
-        if (!isConnected) {
+        if (!isConnected || handedOff) {
             return@withContext TransportResult.Error(
-                IOException("Соединение потеряно"),
+                readFailure ?: IOException("Соединение потеряно"),
                 "",
             )
         }
@@ -215,6 +237,7 @@ class BluetoothSppTransport(
 
             if (value == EOF) {
                 markUnsynced(activeSocket)
+                readFailure?.let { return@withContext TransportResult.Error(it, builder.toString()) }
                 return@withContext TransportResult.Eof(builder.toString())
             }
             val char = value.toChar()
@@ -262,12 +285,14 @@ class BluetoothSppTransport(
                         incoming.put(buffer[index].toInt() and 0xFF)
                     }
                 }
-            } catch (_: Exception) {
-                isConnected = false
+            } catch (error: Exception) {
+                if (socket === activeSocket && isConnected) readFailure = error
             } finally {
-                isConnected = false
-                channelSynced = false
-                incoming.offer(EOF)
+                if (socket === activeSocket) {
+                    isConnected = false
+                    channelSynced = false
+                    incoming.offer(EOF)
+                }
             }
         }
         thread.isDaemon = true

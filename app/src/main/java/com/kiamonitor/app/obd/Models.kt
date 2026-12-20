@@ -6,6 +6,14 @@ package com.kiamonitor.app.obd
 
 sealed interface ConnectionState {
     data object Disconnected : ConnectionState
+    data class Paused(val app: String, val seconds: Int? = null) : ConnectionState {
+        val description: String
+            get() = if (seconds == null) {
+                "Мониторинг приостановлен · активна программа: $app"
+            } else {
+                "Ожидание освобождения адаптера · автоподключение через $seconds с"
+            }
+    }
     data class Connecting(val stage: String, val attempt: Int, val previous: String? = null) : ConnectionState {
         val description: String
             get() = "$stage · попытка №$attempt" + (previous?.let { "\nПричина: $it" } ?: "")

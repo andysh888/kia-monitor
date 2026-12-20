@@ -367,6 +367,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
      */
     fun setExcludedPackages(packages: Set<String>) {
         SettingsRepository.update { it.copy(excludedPackages = packages) }
+        if (packages.isNotEmpty() && _ui.value.connection is ConnectionState.Connected) {
+            ensureConflictWatcher()
+        }
+    }
+
+    private fun ensureConflictWatcher() {
+        if (!MonitorService.isRunning && SettingsRepository.settings.value.excludedPackages.isNotEmpty()) {
+            MonitorService.start(getApplication(), showOverlay = false)
+        }
     }
 
     /** Обновляет состояние Bluetooth и список сопряжённых устройств. */
@@ -462,11 +471,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 return@launch
             }
 
+            ObdController.handoff.left()
             ConnectionPolicy.allowReconnectNow()
             val result = ObdController.connect(getApplication(), device)
             val info = ObdController.adapterInfo.value
             if (result.isSuccess) {
                 SettingsRepository.deviceAddress = address
+                ensureConflictWatcher()
             }
             _ui.update {
                 it.copy(

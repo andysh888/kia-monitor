@@ -107,15 +107,39 @@ class Elm327Client(
     private fun String.preview(): String = take(96).replace("\r", "\\r").replace("\n", "\\n")
 
     private suspend fun awaitStartupBoundary() {
-        repeat(4) {
+        var remaining = 4
+        var searching = false
+        while (remaining-- > 0) {
             delay(100L)
+            readerError("ECM")?.let { throw it }
             if (!transport.hasPendingInput()) return
             val completed = transport.consumePendingPrompt()
-            if (completed != null) trace("ECM: пропущен запоздалый RX [${completed.preview()}]")
+            if (completed != null) {
+                trace("ECM: пропущен запоздалый RX [${completed.preview()}]")
+            } else if (!searching && transport.pendingPreview().trim().equals("SEARCHING...", true)) {
+                searching = true
+                remaining = 30
+                trace("ECM: SEARCHING... между командами, ждём завершения до 3 с")
+            }
         }
         val reason = "ECM: нет тишины перед TX [${transport.pendingPreview().preview()}]"
         markChannelLost(reason)
         throw IOException(reason)
+    }
+
+    private fun readerError(command: String): IOException? {
+        if (transport.handedOff) {
+            val reason = "$command: обмен остановлен для программы-исключения"
+            if (!channelLost) trace(reason)
+            channelLost = true
+            channelLossReason = reason
+            lastDiagnosticCommand = null
+            return IOException(reason)
+        }
+        val failure = transport.readFailure ?: return null
+        val reason = "$command: Bluetooth ${failure.javaClass.simpleName}: ${failure.message.orEmpty()}"
+        markChannelLost(reason)
+        return IOException(reason, failure)
     }
 
     internal suspend fun verifyEcm(info: AdapterInfo): AdapterInfo = mutex.withLock {
@@ -867,6 +891,7 @@ class Elm327Client(
         if (channelLost) {
             return Result.failure(IOException("Канал ELM327 не синхронизирован"))
         }
+        readerError(command)?.let { return Result.failure(it) }
         if (transport.hasPendingInput()) {
             val reason = "Запоздалый ответ ELM327: команда $command не отправлена"
             trace("RX перед TX [${transport.pendingPreview().preview()}]")
@@ -900,6 +925,7 @@ class Elm327Client(
             TransportResult.Error(error, "")
         }
         val duration = (elapsedMs() - startedAt).coerceAtLeast(0L)
+        if (transport.handedOff) readerError(command)?.let { return Result.failure(it) }
         lastDurationMs = duration
         transportFailure = when (transportResult) {
             is TransportResult.Prompt -> null
@@ -936,7 +962,8 @@ class Elm327Client(
                 if (transportResult.cause is kotlinx.coroutines.CancellationException) {
                     throw transportResult.cause
                 }
-                markChannelLost("$command: ${transportResult.cause.message ?: "ошибка Bluetooth"}")
+                val cause = transportResult.cause
+                markChannelLost("$command: Bluetooth ${cause.javaClass.simpleName}: ${cause.message.orEmpty()}")
                 result = Result.failure(transportResult.cause)
                 status = statusOf(result)
                 partial = transportResult.partial
